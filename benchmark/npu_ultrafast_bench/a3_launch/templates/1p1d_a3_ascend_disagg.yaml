@@ -1,0 +1,65 @@
+# =============================================================================
+# Reserved 2-Node Atlas 800T A3 1P1D (Prefill-Decode Disaggregation) Template
+# Model: DeepSeek-V4.1-Flash (W8A8, 16-Die Prefill + 16-Die Decode)
+# Transfer Engine: --disaggregation-transfer-backend ascend (memfabric_hybrid)
+# =============================================================================
+
+schema_version: "1p1d-a3-ascend-v0"
+model:
+  name: "DeepSeek-V4.1-Flash"
+  quantization: "modelslim"
+  attention_backend: "dsv4"
+  kv_cache_dtype: "bfloat16"
+  page_size: 128
+
+hardware_topology:
+  platform: "Ascend Atlas 800T A3"
+  cards_per_node: 8
+  dies_per_card: 2
+  dies_per_node: 16
+  hbm_gb_per_die: 64
+  visible_devices: "0-15"
+
+disaggregation:
+  transfer_backend: "ascend"
+  engine: "memfabric_hybrid.TransferEngine"
+  bootstrap_port: 18998
+  # TCP metadata store URL shared by Prefill and Decode nodes
+  ascend_mf_store_url: "tcp://${PREFILL_NODE_IP}:24680"
+  # Supported protocols: sdma (same-supernode/HCCS) | device_rdma (cross-node RoCE)
+  ascend_mf_transfer_protocol: "${ASCEND_MF_TRANSFER_PROTOCOL:-sdma}"
+  allowed_protocols:
+    - "sdma"
+    - "device_rdma"
+  indexer_state_registration: "sglang.srt.hardware_backend.npu.disaggregation:register_npu_indexer_state"
+
+prefill_node:
+  role: "prefill"
+  tp_size: 16
+  attn_dp_size: 4
+  enable_prefill_cp: true
+  cp_strategy: "zigzag"
+  moe_a2a_backend: "deepep"
+  deepep_mode: "normal"
+  mem_fraction_static: 0.68
+  disable_decode_cuda_graph: true
+  disable_prefill_cuda_graph: true
+  port: 30001
+
+decode_node:
+  role: "decode"
+  tp_size: 16
+  attn_dp_size: 16
+  moe_a2a_backend: "deepep"
+  deepep_mode: "low_latency"
+  mem_fraction_static: 0.71
+  disable_radix_cache: true
+  cuda_graph_bs_decode: [1]
+  enable_torch_compile: false
+  static_kernel_compile: false
+  port: 30002
+
+router:
+  binary: "sgl-router"
+  port: 30000
+  policy: "round_robin"
