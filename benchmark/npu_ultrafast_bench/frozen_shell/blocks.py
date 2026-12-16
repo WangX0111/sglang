@@ -99,7 +99,7 @@ BLOCK_SPECS: Dict[BlockId, BlockBoundarySpec] = {
         input_contract=("hidden_states[B, H]",),
         output_contract=("topk_weights[B, K]", "topk_ids[B, K]", "dispatched_tokens"),
         sglang_target_symbols=(
-            "sglang.srt.hardware_backend.npu.moe.topk:moe_gating_top_k",
+            "sglang.srt.hardware_backend.npu.moe.topk:fused_topk_npu",
             "sglang.srt.layers.moe.token_dispatcher.ascend_ops:AscendOpsDispatcher",
         ),
         hot_swappable_phase0=False,
@@ -113,7 +113,10 @@ BLOCK_SPECS: Dict[BlockId, BlockBoundarySpec] = {
         output_contract=("attn_output[B, H]",),
         sglang_target_symbols=(
             "sglang.srt.hardware_backend.npu.attention.ascend_backend:AscendAttnBackend.forward_decode_graph",
-            "sglang.srt.hardware_backend.npu.attention.dsv4_backend:DeepseekV4AscendAttnBackend.forward_decode_graph",
+            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend:DeepseekV4AscendAttnBackend.forward",
+            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend:LowRatioCompressAscendBackendMixin._forward_low_ratio_attention",
+            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend:DeepseekV4AscendAttnBackend._forward_swa",
+            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend:DeepseekV4AscendAttnBackend._forward_compressed",
             "sglang.srt.hardware_backend.npu.attention.mla_preprocess:NPUFusedMLAPreprocess.forward",
         ),
         hot_swappable_phase0=True,
@@ -167,17 +170,34 @@ BLOCK_SPECS: Dict[BlockId, BlockBoundarySpec] = {
 }
 
 
-def resolve_sglang_symbol(symbol_path: str) -> Optional[Any]:
+def resolve_sglang_symbol(
+    symbol_path: str,
+    *,
+    strict: bool = False,
+) -> Optional[Any]:
     """Lazily resolve a ``module.path:Attr.subattr`` SGLang symbol.
 
-    Returns ``None`` cleanly when running on a CPU/Mock host without ``torch`` or
-    ``torch_npu``, rather than raising ``ImportError`` at module import time.
+    When ``strict=False`` (default), returns ``None`` cleanly when running on a
+    CPU/Mock host without ``torch`` or ``torch_npu``, rather than raising
+    ``ImportError`` at module import time.
+    When ``strict=True``, raises ``ValueError`` / ``ImportError`` /
+    ``AttributeError`` immediately if the symbol cannot be resolved.
     """
     if ":" not in symbol_path:
+        if strict:
+            raise ValueError(
+                f"Invalid SGLang symbol path (expected 'module:Attr'): {symbol_path!r}"
+            )
         return None
     mod_name, attr_chain = symbol_path.split(":", 1)
-    try:
+    if strict:
         obj: Any = importlib.import_module(mod_name)
+        for part in attr_chain.split("."):
+            obj = getattr(obj, part)
+        return obj
+
+    try:
+        obj = importlib.import_module(mod_name)
     except Exception:
         return None
     for part in attr_chain.split("."):
@@ -317,29 +337,102 @@ class MLAPOContractError(RuntimeError):
 class KAAttentionProxy:
     """Zero-model-edit hot-swap proxy for ``KA`` (Attention decode path).
 
-    Wraps ``DeepseekV4AscendAttnBackend`` / ``AscendAttnBackend`` (or any compatible
-    mock backend) by proxying ``forward_decode_graph`` and enforcing the
-    ``SGLANG_NPU_USE_MLAPO`` contract:
+    Explicitly distinguishes between:
+      - ``DeepseekV4AscendAttnBackend`` (in ``ascend_dsv4_backend.py``):
+        real decode entry is ``forward`` (dispatching to
+        ``_forward_low_ratio_attention``, ``_forward_swa``, or
+        ``_forward_compressed``; inherited ``forward_decode_graph`` is unused).
+        Binds ``forward`` by default, or any explicitly requested DSV4 sub-path
+        (``_forward_low_ratio_attention`` / ``_forward_swa`` / ``_forward_compressed``).
+      - ``AscendAttnBackend`` (in ``ascend_backend.py``):
+        real decode entry is ``forward_decode_graph`` (or ``forward_decode``).
+
+    Enforces the ``SGLANG_NPU_USE_MLAPO`` contract:
       - If ``SGLANG_NPU_USE_MLAPO=1`` at attach time:
         1. Toggling ``SGLANG_NPU_USE_MLAPO`` mid-session is strictly forbidden;
         2. Swapping a candidate that alters MLA preprocessing requires either
-           locking MLAPO unchanged (``include_mlapo_preprocess=False`` and candidate
-           declared ``mlapo_compatible=True``) OR explicitly binding
-           ``NPUFusedMLAPreprocess.forward`` into the ``KA`` boundary.
+           locking MLAPO unchanged (``include_mlapo_preprocess=False``) OR
+           explicitly binding ``NPUFusedMLAPreprocess.forward`` into ``KA``.
     """
+
+    DSV4_HOOK_METHODS: Tuple[str, ...] = (
+        "forward",
+        "_forward_low_ratio_attention",
+        "_forward_swa",
+        "_forward_compressed",
+    )
+    ASCEND_HOOK_METHODS: Tuple[str, ...] = (
+        "forward_decode_graph",
+        "forward_decode",
+        "forward",
+    )
+
+    @classmethod
+    def detect_backend_kind(cls, attn_backend: Any) -> str:
+        """Distinguish ``DeepseekV4AscendAttnBackend`` from ``AscendAttnBackend``."""
+        mro_names = [c.__name__ for c in type(attn_backend).__mro__]
+        if any("DeepseekV4" in name or "DSV4" in name for name in mro_names):
+            return "deepseek_v4"
+        if hasattr(attn_backend, "_forward_low_ratio_attention") or (
+            hasattr(attn_backend, "_forward_swa")
+            and hasattr(attn_backend, "_forward_compressed")
+        ):
+            return "deepseek_v4"
+        if hasattr(attn_backend, "_dsv4_has_low_ratio"):
+            return "deepseek_v4"
+        return "ascend_attn"
+
+    @classmethod
+    def resolve_hook_method(
+        cls,
+        attn_backend: Any,
+        hook_method: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """Return ``(backend_kind, attr_name)`` for binding KA without dead hooks."""
+        backend_kind = cls.detect_backend_kind(attn_backend)
+        if hook_method is not None:
+            if not callable(getattr(attn_backend, hook_method, None)):
+                raise AttributeError(
+                    f"Target attention backend ({type(attn_backend).__name__}) "
+                    f"does not expose callable '{hook_method}'"
+                )
+            if backend_kind == "deepseek_v4" and hook_method == "forward_decode_graph":
+                raise ValueError(
+                    "Refusing to bind dead hook 'forward_decode_graph' on "
+                    "DeepseekV4AscendAttnBackend; use 'forward', "
+                    "'_forward_low_ratio_attention', '_forward_swa', or '_forward_compressed'."
+                )
+            return backend_kind, hook_method
+
+        if backend_kind == "deepseek_v4":
+            for method in cls.DSV4_HOOK_METHODS:
+                if callable(getattr(attn_backend, method, None)):
+                    return backend_kind, method
+            raise AttributeError(
+                f"DeepseekV4 attention backend ({type(attn_backend).__name__}) must expose "
+                f"one of {cls.DSV4_HOOK_METHODS}"
+            )
+
+        for method in cls.ASCEND_HOOK_METHODS:
+            if callable(getattr(attn_backend, method, None)):
+                return backend_kind, method
+        raise AttributeError(
+            f"Target attention backend ({type(attn_backend).__name__}) must expose "
+            f"one of {cls.ASCEND_HOOK_METHODS}"
+        )
 
     def __init__(
         self,
         attn_backend: Any,
         *,
+        hook_method: Optional[str] = None,
         mlapo_preprocess: Optional[Any] = None,
         include_mlapo_preprocess: bool = False,
         env: Optional[Mapping[str, str]] = None,
     ) -> None:
-        if not hasattr(attn_backend, "forward_decode_graph"):
-            raise AttributeError(
-                "Target attention backend must expose 'forward_decode_graph'"
-            )
+        self._backend_kind, self._hook_attr = self.resolve_hook_method(
+            attn_backend, hook_method=hook_method
+        )
         self._backend = attn_backend
         self._mlapo_preprocess = mlapo_preprocess
         self._include_mlapo_preprocess = include_mlapo_preprocess
@@ -353,21 +446,37 @@ class KAAttentionProxy:
                     "an NPUFusedMLAPreprocess object exposing '.forward'"
                 )
 
-        self._baseline_decode_graph: Callable[..., Any] = attn_backend.forward_decode_graph
+        self._baseline_decode_graph: Callable[..., Any] = getattr(
+            attn_backend, self._hook_attr
+        )
         self._active_decode_graph: Callable[..., Any] = self._baseline_decode_graph
         self._active_version: str = "baseline"
 
         self._baseline_mlapo_forward: Optional[Callable[..., Any]] = (
-            mlapo_preprocess.forward if mlapo_preprocess is not None and hasattr(mlapo_preprocess, "forward") else None
+            mlapo_preprocess.forward
+            if mlapo_preprocess is not None and hasattr(mlapo_preprocess, "forward")
+            else None
         )
-        self._active_mlapo_forward: Optional[Callable[..., Any]] = self._baseline_mlapo_forward
+        self._active_mlapo_forward: Optional[Callable[..., Any]] = (
+            self._baseline_mlapo_forward
+        )
         self._installed = False
         self.call_count = 0
+        self.baseline_call_count = 0
+        self.candidate_call_count = 0
 
     def _read_mlapo_flag(self) -> bool:
         source = self._env_source if self._env_source is not None else os.environ
         raw = str(source.get("SGLANG_NPU_USE_MLAPO", "0")).strip().lower()
         return raw in ("1", "true", "yes", "on")
+
+    @property
+    def backend_kind(self) -> str:
+        return self._backend_kind
+
+    @property
+    def hook_method(self) -> str:
+        return self._hook_attr
 
     @property
     def mlapo_enabled(self) -> bool:
@@ -390,7 +499,7 @@ class KAAttentionProxy:
         """Bind proxy dispatcher onto the target backend without editing SGLang source."""
         if self._installed:
             return
-        self._backend.forward_decode_graph = self._dispatch_decode_graph
+        setattr(self._backend, self._hook_attr, self._dispatch_decode_graph)
         if self._include_mlapo_preprocess and self._mlapo_preprocess is not None:
             self._mlapo_preprocess.forward = self._dispatch_mlapo_forward
         self._installed = True
@@ -399,8 +508,12 @@ class KAAttentionProxy:
         """Restore original backend callables cleanly."""
         if not self._installed:
             return
-        self._backend.forward_decode_graph = self._baseline_decode_graph
-        if self._include_mlapo_preprocess and self._mlapo_preprocess is not None and self._baseline_mlapo_forward is not None:
+        setattr(self._backend, self._hook_attr, self._baseline_decode_graph)
+        if (
+            self._include_mlapo_preprocess
+            and self._mlapo_preprocess is not None
+            and self._baseline_mlapo_forward is not None
+        ):
             self._mlapo_preprocess.forward = self._baseline_mlapo_forward
         self._active_decode_graph = self._baseline_decode_graph
         self._active_mlapo_forward = self._baseline_mlapo_forward
@@ -448,6 +561,10 @@ class KAAttentionProxy:
     def _dispatch_decode_graph(self, *args: Any, **kwargs: Any) -> Any:
         self.verify_mlapo_contract()
         self.call_count += 1
+        if self._active_version == "baseline":
+            self.baseline_call_count += 1
+        else:
+            self.candidate_call_count += 1
         return self._active_decode_graph(*args, **kwargs)
 
     def _dispatch_mlapo_forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -495,6 +612,8 @@ class KMMoEProxy:
         self._active_version: str = "baseline"
         self._installed = False
         self.call_count = 0
+        self.baseline_call_count = 0
+        self.candidate_call_count = 0
 
     @property
     def mode(self) -> KMProxyMode:
@@ -532,4 +651,8 @@ class KMMoEProxy:
 
     def _dispatch(self, *args: Any, **kwargs: Any) -> Any:
         self.call_count += 1
+        if self._active_version == "baseline":
+            self.baseline_call_count += 1
+        else:
+            self.candidate_call_count += 1
         return self._active_fn(*args, **kwargs)

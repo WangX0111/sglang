@@ -33,7 +33,16 @@ from .guards import (
     WeightLayout,
     WeightLayoutGuard,
 )
-from .timer import ABBATimingResult, FrozenEventTimer
+from .timer import ABBATimingResult, FrozenEventTimer, StepCountMismatchError, _try_import_torch_npu
+
+
+class NPUHardwareRequiredError(RuntimeError):
+    """Raised in ``BENCH_MODE=npu`` when Ascend NPU hardware / live SGLang runner is absent."""
+
+    code: str = "NPU_HARDWARE_REQUIRED"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"[{self.code}] {message}")
 
 
 # ---------------------------------------------------------------------------
@@ -104,18 +113,57 @@ class DecodeStepResult:
 
 
 class _MockAttnBackend:
-    """Minimal mock mimicking DeepseekV4AscendAttnBackend.forward_decode_graph."""
+    """Mock mimicking ``DeepseekV4AscendAttnBackend`` real decode call graph.
+
+    In SGLang's ``ascend_dsv4_backend.py``, ``DeepseekV4AscendAttnBackend``
+    inherits from ``AscendAttnBackend`` (so ``forward_decode_graph`` exists on
+    the class via inheritance, but is NEVER called during DSV4 decode). Instead
+    DSV4 executes ``forward() -> _forward_low_ratio_attention() / _forward_swa() /
+    _forward_compressed()``.
+    """
+
+    _dsv4_has_low_ratio: bool = True
 
     def __init__(self, impl_fn: Callable[..., List[float]]) -> None:
         self._impl_fn = impl_fn
 
-    def forward_decode_graph(
+    def forward_decode_graph(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(
+            "Dead hook trap: DeepseekV4AscendAttnBackend does not execute "
+            "inherited forward_decode_graph during decode!"
+        )
+
+    def _forward_low_ratio_attention(
         self,
         hidden: Sequence[float],
         kv_snapshot: KVSnapshot,
         weights: Sequence[Sequence[float]],
     ) -> List[float]:
         return self._impl_fn(hidden, kv_snapshot, weights)
+
+    def _forward_swa(
+        self,
+        hidden: Sequence[float],
+        kv_snapshot: KVSnapshot,
+        weights: Sequence[Sequence[float]],
+    ) -> List[float]:
+        return self._impl_fn(hidden, kv_snapshot, weights)
+
+    def _forward_compressed(
+        self,
+        hidden: Sequence[float],
+        kv_snapshot: KVSnapshot,
+        weights: Sequence[Sequence[float]],
+    ) -> List[float]:
+        return self._impl_fn(hidden, kv_snapshot, weights)
+
+    def forward(
+        self,
+        hidden: Sequence[float],
+        kv_snapshot: KVSnapshot,
+        weights: Sequence[Sequence[float]],
+    ) -> List[float]:
+        return self._forward_low_ratio_attention(hidden, kv_snapshot, weights)
 
 
 class _MockMoERunnerCore:
@@ -192,6 +240,10 @@ class DSV41MockModel:
         self.kh_override: Optional[Callable[[Sequence[float], Sequence[Sequence[float]]], List[float]]] = None
 
         self.step_counter = 0
+        self.kd_baseline_step_count = 0
+        self.kd_override_step_count = 0
+        self.kh_baseline_call_count = 0
+        self.kh_override_call_count = 0
 
     @staticmethod
     def _make_matrix(rows: int, cols: int, seed: int, scale: float) -> List[List[float]]:
@@ -337,7 +389,7 @@ class DSV41MockModel:
             ka_out = self.golden_ka(norm1, kv_snapshot, self.attn_w)
             res1 = self.golden_kd_residual(x_in, ka_out)
         else:
-            ka_out = self.attn_backend.forward_decode_graph(norm1, kv_snapshot, self.attn_w)
+            ka_out = self.attn_backend.forward(norm1, kv_snapshot, self.attn_w)
             if self.kd_override is not None:
                 res1 = self.kd_override(x_in, ka_out)
             else:
@@ -362,13 +414,17 @@ class DSV41MockModel:
                 )
             if self.kd_override is not None:
                 res2 = self.kd_override(res1, km_out)
+                self.kd_override_step_count += 1
             else:
                 res2 = [quantize_bf16(v) for v in self.golden_kd_residual(res1, km_out)]
+                self.kd_baseline_step_count += 1
             norm_final = rms_norm(res2)
             if self.kh_override is not None:
                 logits = self.kh_override(norm_final, self.lm_head_w)
+                self.kh_override_call_count += 1
             else:
                 logits = [quantize_bf16(v) for v in self.golden_kh_logits(norm_final, self.lm_head_w)]
+                self.kh_baseline_call_count += 1
 
         lps = log_softmax(logits)
         sampled_token = (
@@ -466,13 +522,47 @@ class ResidentDecodeShell:
         self.graph_tx: Optional[ACLGraphSwapTransaction] = None
         self.rank_coordinator: Optional[MultiRankSwapCoordinator] = None
         self._sglang_runner: Optional[Any] = None
+        self._golden_provider: Optional[Callable[[str], DecodeStepResult]] = None
+        self._decode_step_fn: Optional[Callable[[str, KVSnapshot], DecodeStepResult]] = None
         self._loaded = False
         self._load_count = 0
         self._golden_cache: Dict[str, DecodeStepResult] = {}
         self._baseline_cache: Dict[str, DecodeStepResult] = {}
+        self.last_abba_candidate_proxy_calls: int = 0
+        self.last_abba_baseline_proxy_calls: int = 0
 
         if self.config.mock:
             self._init_mock_runtime()
+
+    def replace_timer(self, new_timer: FrozenEventTimer) -> None:
+        """Install a freshly constructed sealed timer (never mutates an existing timer)."""
+        if not isinstance(new_timer, FrozenEventTimer):
+            raise TypeError("new_timer must be a FrozenEventTimer instance")
+        new_timer.verify_integrity()
+        self.timer = new_timer
+
+    def require_npu_runtime(self) -> None:
+        """Fail fast with structured ``NPU_HARDWARE_REQUIRED`` if live NPU runtime is absent."""
+        if self.config.mock:
+            return
+        if self._sglang_runner is None:
+            has_torch_npu = _try_import_torch_npu() is not None
+            hw_note = (
+                "torch_npu detected, but no active SGLang ModelRunner was attached."
+                if has_torch_npu
+                else "torch_npu / Ascend NPU device is not available on this host."
+            )
+            raise NPUHardwareRequiredError(
+                f"{hw_note} Real BENCH_MODE=npu execution requires running on an Atlas 800T A3 "
+                f"(16 Dies) host and attaching an active SGLang ModelRunner + FP32 Golden provider "
+                f"via ResidentDecodeShell.attach_sglang_runner(model_runner, golden_provider=..., "
+                f"decode_step_fn=...). Pass --mock only for local synthetic verification "
+                f"(which is marked hardware_verified=false, approvable=false)."
+            )
+        if self._decode_step_fn is None and self.mock_model is None:
+            raise NPUHardwareRequiredError(
+                "Attached SGLang ModelRunner requires a decode_step_fn callback for NPU decode replay."
+            )
 
     @property
     def load_count(self) -> int:
@@ -542,15 +632,21 @@ class ResidentDecodeShell:
         model_runner: Any,
         *,
         attn_backend: Optional[Any] = None,
+        ka_hook_method: Optional[str] = None,
         moe_target: Optional[Any] = None,
         mlapo_preprocess: Optional[Any] = None,
+        golden_provider: Optional[Callable[[str], DecodeStepResult]] = None,
+        decode_step_fn: Optional[Callable[[str, KVSnapshot], DecodeStepResult]] = None,
+        release_decode_cuda_graph_fn: Optional[Callable[..., Any]] = None,
+        drop_elastic_cuda_graph_state_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
-        """Lazily attach to a real SGLang ``ModelRunner`` on Ascend NPU."""
+        """Attach to a real SGLang ``ModelRunner`` on Ascend NPU (strict fail-closed)."""
         self._sglang_runner = model_runner
         backend_obj = attn_backend or getattr(model_runner, "attn_backend", None)
-        if backend_obj is not None and hasattr(backend_obj, "forward_decode_graph"):
+        if backend_obj is not None:
             self.ka_proxy = KAAttentionProxy(
                 backend_obj,
+                hook_method=ka_hook_method,
                 mlapo_preprocess=mlapo_preprocess,
                 include_mlapo_preprocess=self.config.include_mlapo_preprocess,
                 env=self._env,
@@ -562,9 +658,16 @@ class ResidentDecodeShell:
         self.graph_tx = ACLGraphSwapTransaction.from_model_runner(
             model_runner,
             cuda_graph_bs_decode=self.config.cuda_graph_bs_decode,
+            release_decode_cuda_graph_fn=release_decode_cuda_graph_fn,
+            drop_elastic_cuda_graph_state_fn=drop_elastic_cuda_graph_state_fn,
         )
+        if golden_provider is not None:
+            self._golden_provider = golden_provider
+        if decode_step_fn is not None:
+            self._decode_step_fn = decode_step_fn
         self._load_count = max(self._load_count, 1)
         self._loaded = True
+        self.build_kv_snapshots(self.config.context_tiers)
 
     def build_kv_snapshots(self, tiers: Sequence[str] = ("1K", "8K", "32K", "128K")) -> Dict[str, KVSnapshot]:
         built: Dict[str, KVSnapshot] = {}
@@ -578,12 +681,17 @@ class ResidentDecodeShell:
     def get_fp32_golden(self, tier: str) -> DecodeStepResult:
         norm_tier = tier.upper()
         if norm_tier not in self._golden_cache:
-            if self.mock_model is None:
-                raise RuntimeError("FP32 golden reference requires mock_model or explicit golden provider")
-            snap = self.kv_driver.get_snapshot(norm_tier)
-            self._golden_cache[norm_tier] = self.mock_model.forward_decode(
-                snap, use_fp32_golden=True, km_mode=self.config.km_mode
-            )
+            if self._golden_provider is not None:
+                self._golden_cache[norm_tier] = self._golden_provider(norm_tier)
+            elif self.mock_model is not None:
+                snap = self.kv_driver.get_snapshot(norm_tier)
+                self._golden_cache[norm_tier] = self.mock_model.forward_decode(
+                    snap, use_fp32_golden=True, km_mode=self.config.km_mode
+                )
+            else:
+                raise NPUHardwareRequiredError(
+                    "FP32 golden reference requires an explicit golden_provider in NPU mode."
+                )
         return self._golden_cache[norm_tier]
 
     def get_baseline_reference(self, tier: str) -> DecodeStepResult:
@@ -592,13 +700,17 @@ class ResidentDecodeShell:
             self.rollback_all()
             golden = self.get_fp32_golden(norm_tier)
             snap = self.kv_driver.get_snapshot(norm_tier)
-            assert self.mock_model is not None
-            self._baseline_cache[norm_tier] = self.mock_model.forward_decode(
-                snap,
-                use_fp32_golden=False,
-                golden_logprobs_ref=golden.logprobs,
-                km_mode=self.config.km_mode,
-            )
+            if self._decode_step_fn is not None:
+                self._baseline_cache[norm_tier] = self._decode_step_fn(norm_tier, snap)
+            elif self.mock_model is not None:
+                self._baseline_cache[norm_tier] = self.mock_model.forward_decode(
+                    snap,
+                    use_fp32_golden=False,
+                    golden_logprobs_ref=golden.logprobs,
+                    km_mode=self.config.km_mode,
+                )
+            else:
+                self.require_npu_runtime()
         return self._baseline_cache[norm_tier]
 
     def hot_swap(
@@ -666,22 +778,57 @@ class ResidentDecodeShell:
             self.mock_model.kh_override = None
         self.registry.rollback_to_baseline()
 
+    def get_proxy_call_counters(
+        self, block_id: BlockId
+    ) -> Tuple[Callable[[], int], Callable[[], int]]:
+        """Return independent ``(baseline_counter_fn, candidate_counter_fn)`` for a block.
+
+        Guarantees that a dead hook (where candidate proxy ``call_count`` stays 0)
+        is immediately caught and rejected fail-closed instead of silently timing
+        baseline twice.
+        """
+        if block_id == BlockId.KA:
+            if self.ka_proxy is None:
+                raise RuntimeError("KA hot-swap requires an installed KAAttentionProxy")
+            proxy = self.ka_proxy
+            return (lambda: proxy.baseline_call_count, lambda: proxy.candidate_call_count)
+        if block_id == BlockId.KM:
+            if self.km_proxy is None:
+                raise RuntimeError("KM hot-swap requires an installed KMMoEProxy")
+            proxy_m = self.km_proxy
+            return (lambda: proxy_m.baseline_call_count, lambda: proxy_m.candidate_call_count)
+        if block_id == BlockId.KD and self.mock_model is not None:
+            model = self.mock_model
+            return (lambda: model.kd_baseline_step_count, lambda: model.kd_override_step_count)
+        if block_id == BlockId.KH and self.mock_model is not None:
+            model = self.mock_model
+            return (lambda: model.kh_baseline_call_count, lambda: model.kh_override_call_count)
+        raise ValueError(f"No independent proxy call counter available for block {block_id}")
+
     def run_decode_step(self, tier: str) -> DecodeStepResult:
         """Run one decode step on the frozen KV snapshot and verify zero KV drift."""
         norm_tier = tier.upper()
         snap = self.kv_driver.get_snapshot(norm_tier)
         self.kv_driver.verify_no_drift(norm_tier)
-        golden = self.get_fp32_golden(norm_tier)
 
-        assert self.mock_model is not None
-        result = self.mock_model.forward_decode(
-            snap,
-            use_fp32_golden=False,
-            golden_logprobs_ref=golden.logprobs,
-            km_mode=self.config.km_mode,
-        )
+        if self._decode_step_fn is not None:
+            result = self._decode_step_fn(norm_tier, snap)
+        elif self.mock_model is not None:
+            golden = self.get_fp32_golden(norm_tier)
+            result = self.mock_model.forward_decode(
+                snap,
+                use_fp32_golden=False,
+                golden_logprobs_ref=golden.logprobs,
+                km_mode=self.config.km_mode,
+            )
+        else:
+            self.require_npu_runtime()
+            raise AssertionError("unreachable")
+
         # Preserve realistic KV write bandwidth via cyclic overwrite of the single scratch slot
-        self.kv_driver.write_scratch_kv(norm_tier, result.block_outputs[BlockId.KA.value][0])
+        ka_vals = result.block_outputs.get(BlockId.KA.value)
+        scratch_val = float(ka_vals[0]) if ka_vals else 0.0
+        self.kv_driver.write_scratch_kv(norm_tier, scratch_val)
         self.kv_driver.verify_no_drift(norm_tier)
         return result
 
@@ -695,12 +842,20 @@ class ResidentDecodeShell:
         steps_per_block: int = 8,
         abba_repeats: int = 2,
         weight_layout: Optional[WeightLayout] = None,
+        on_post_warmup: Optional[Callable[[], None]] = None,
     ) -> ABBATimingResult:
-        """Run pre-timing warmup + ABBA interleaved timing without reloading weights."""
+        """Run pre-timing warmup + ABBA interleaved timing without reloading weights.
+
+        Enforces independent candidate proxy call-count verification (fail-closed
+        if ``candidate_call_count == 0`` or does not match ``expected_steps``).
+        """
         norm_tier = tier.upper()
         if norm_tier not in CONTEXT_LENGTH_TIERS:
             raise ValueError(f"Unknown context tier: {tier}")
-        assert self.mock_model is not None
+        if self.mock_model is None and self._decode_step_fn is None:
+            self.require_npu_runtime()
+
+        baseline_counter_fn, candidate_counter_fn = self.get_proxy_call_counters(block_id)
 
         def _switch_baseline() -> None:
             self.rollback_all()
@@ -718,12 +873,34 @@ class ResidentDecodeShell:
 
         # Independent pre-timing warmup (Guard 5) for both baseline & candidate
         _switch_baseline()
+        base_warmup_before = baseline_counter_fn()
         self.compile_guard.run_pre_timing_warmup(lambda: self.run_decode_step(norm_tier))
-        _switch_candidate()
-        self.compile_guard.run_pre_timing_warmup(lambda: self.run_decode_step(norm_tier))
+        base_warmup_delta = baseline_counter_fn() - base_warmup_before
+        if base_warmup_delta != self.compile_guard.pre_timing_warmup_steps:
+            raise StepCountMismatchError(
+                f"Dead hook detected during baseline warmup for block {block_id.value}: "
+                f"expected {self.compile_guard.pre_timing_warmup_steps} calls, observed {base_warmup_delta}."
+            )
 
+        _switch_candidate()
+        cand_warmup_before = candidate_counter_fn()
+        self.compile_guard.run_pre_timing_warmup(lambda: self.run_decode_step(norm_tier))
+        cand_warmup_delta = candidate_counter_fn() - cand_warmup_before
+        if cand_warmup_delta != self.compile_guard.pre_timing_warmup_steps:
+            self.rollback_all()
+            raise StepCountMismatchError(
+                f"Dead hook detected during candidate warmup for block {block_id.value} "
+                f"(variant '{candidate_name}'): expected {self.compile_guard.pre_timing_warmup_steps} "
+                f"proxy calls, observed {cand_warmup_delta}."
+            )
+
+        if on_post_warmup is not None:
+            on_post_warmup()
+
+        base_before = baseline_counter_fn()
+        cand_before = candidate_counter_fn()
         try:
-            return self.timer.measure_abba(
+            res = self.timer.measure_abba(
                 baseline_label="baseline",
                 candidate_label=candidate_name,
                 baseline_fn=lambda: self.run_decode_step(norm_tier),
@@ -732,9 +909,22 @@ class ResidentDecodeShell:
                 abba_repeats=abba_repeats,
                 on_switch_to_baseline=_switch_baseline,
                 on_switch_to_candidate=_switch_candidate,
-                baseline_counter_fn=lambda: self.mock_model.step_counter,  # type: ignore[union-attr]
-                candidate_counter_fn=lambda: self.mock_model.step_counter,  # type: ignore[union-attr]
+                baseline_counter_fn=baseline_counter_fn,
+                candidate_counter_fn=candidate_counter_fn,
             )
+            self.last_abba_baseline_proxy_calls = baseline_counter_fn() - base_before
+            self.last_abba_candidate_proxy_calls = candidate_counter_fn() - cand_before
+            expected_total = 2 * abba_repeats * steps_per_block
+            if (
+                self.last_abba_candidate_proxy_calls <= 0
+                or self.last_abba_candidate_proxy_calls != expected_total
+            ):
+                raise StepCountMismatchError(
+                    f"Dead hook or step mismatch for candidate '{candidate_name}' "
+                    f"(block {block_id.value}): expected {expected_total} proxy calls, "
+                    f"observed {self.last_abba_candidate_proxy_calls}."
+                )
+            return res
         finally:
             self.rollback_all()
             self.kv_driver.restore_snapshot(norm_tier)

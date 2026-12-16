@@ -27,9 +27,16 @@ if __package__ in (None, ""):
         compute_a3_sol_lower_bound,
     )
     from benchmark.npu_ultrafast_bench.dev.resident_ab import make_mock_latency_fn
+    from benchmark.npu_ultrafast_bench.frozen_shell.blocks import BlockId
+    from benchmark.npu_ultrafast_bench.frozen_shell.guards import WeightLayout
     from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
+        NPUHardwareRequiredError,
         ResidentDecodeShell,
         ShellConfig,
+    )
+    from benchmark.npu_ultrafast_bench.frozen_shell.timer import (
+        FrozenEventTimer,
+        StepCountMismatchError,
     )
     from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
     from benchmark.npu_ultrafast_bench.verifier.trust_check import (
@@ -42,7 +49,14 @@ if __package__ in (None, ""):
 else:
     from .msprof_sol import A3SOLConfig, compute_a3_sol_lower_bound
     from .resident_ab import make_mock_latency_fn
-    from ..frozen_shell.runtime import ResidentDecodeShell, ShellConfig
+    from ..frozen_shell.blocks import BlockId
+    from ..frozen_shell.guards import WeightLayout
+    from ..frozen_shell.runtime import (
+        NPUHardwareRequiredError,
+        ResidentDecodeShell,
+        ShellConfig,
+    )
+    from ..frozen_shell.timer import FrozenEventTimer, StepCountMismatchError
     from ..verifier.metrics import ThreeDimVerifier
     from ..verifier.trust_check import RuntimeTrustChecker, StaticTrustChecker
     from ..verifier.variant_zoo import get_variant_spec
@@ -66,6 +80,22 @@ class TierOutcome:
         }
 
 
+def _gate_evidence_metadata(*, mock: bool, overall_passed: bool) -> Dict[str, Any]:
+    if mock:
+        return {
+            "mode": "mock",
+            "evidence_class": "synthetic_mock",
+            "hardware_verified": False,
+            "approvable": False,
+        }
+    return {
+        "mode": "npu",
+        "evidence_class": "hardware_npu",
+        "hardware_verified": True,
+        "approvable": bool(overall_passed),
+    }
+
+
 def run_tiered_gate(
     *,
     variant_name: str,
@@ -77,22 +107,43 @@ def run_tiered_gate(
     full_contexts: Sequence[str] = ("1K", "8K", "32K", "128K"),
     mock: bool = True,
     sol_config: Optional[A3SOLConfig] = None,
+    shell_override: Optional[ResidentDecodeShell] = None,
+    model_runner: Optional[Any] = None,
+    attn_backend: Optional[Any] = None,
+    moe_target: Optional[Any] = None,
+    mlapo_preprocess: Optional[Any] = None,
+    golden_provider: Optional[Any] = None,
+    decode_step_fn: Optional[Any] = None,
+    candidate_block_id: Optional[BlockId] = None,
+    candidate_impl: Optional[Any] = None,
+    candidate_weight_layout: Optional[WeightLayout] = None,
 ) -> Dict[str, Any]:
     """Run the 4-tier early-stop gate on a candidate variant."""
-    if not mock:
-        raise RuntimeError(
-            "Real Ascend NPU execution requires an A3 host with SGLang ModelRunner attached; "
-            "pass --mock for local CPU/Mock verification."
+    if not mock and (
+        latency_factor_override is not None or latency_ms_override is not None
+    ):
+        raise ValueError(
+            "Latency injection flags (--latency-factor / --latency-ms-override) "
+            "are strictly forbidden outside --mock mode."
         )
 
-    spec = get_variant_spec(variant_name)
-    source = source_code_override if source_code_override is not None else spec.source_code
+    spec = get_variant_spec(variant_name) if mock or candidate_impl is None else None
+    block_id = candidate_block_id or (spec.block_id if spec is not None else BlockId.KA)
+    weight_layout = candidate_weight_layout or (
+        spec.weight_layout if spec is not None else WeightLayout.FRACTAL_NZ
+    )
+    source = (
+        source_code_override
+        if source_code_override is not None
+        else (spec.source_code if spec is not None else "")
+    )
     tiers_executed: List[TierOutcome] = []
 
     def _finish(overall_passed: bool, stopped_at: Optional[int]) -> Dict[str, Any]:
         return {
+            **_gate_evidence_metadata(mock=mock, overall_passed=overall_passed),
             "variant": variant_name,
-            "block_id": spec.block_id.value,
+            "block_id": block_id.value,
             "overall_passed": overall_passed,
             "stopped_at_tier": stopped_at,
             "tiers_executed": [t.to_dict() for t in tiers_executed],
@@ -131,21 +182,46 @@ def run_tiered_gate(
         return _finish(False, 0)
 
     # Set up resident shell once for Tiers 1, 2, 3
-    factor = latency_factor_override if latency_factor_override is not None else spec.mock_latency_factor
-    shell = ResidentDecodeShell(
-        ShellConfig(
-            world_size=world_size,
-            cuda_graph_bs_decode=(1,),
-            mock=True,
-            context_tiers=tuple(c.upper() for c in full_contexts),
+    if shell_override is not None:
+        shell = shell_override
+    else:
+        shell = ResidentDecodeShell(
+            ShellConfig(
+                world_size=world_size,
+                cuda_graph_bs_decode=(1,),
+                mock=mock,
+                context_tiers=tuple(c.upper() for c in full_contexts),
+            )
         )
-    )
-    assert shell.mock_model is not None
+        if not mock:
+            if model_runner is not None:
+                shell.attach_sglang_runner(
+                    model_runner,
+                    attn_backend=attn_backend,
+                    moe_target=moe_target,
+                    mlapo_preprocess=mlapo_preprocess,
+                    golden_provider=golden_provider,
+                    decode_step_fn=decode_step_fn,
+                )
+            shell.require_npu_runtime()
+
     verifier = ThreeDimVerifier()
-    impl = spec.build_impl(shell.mock_model)
+    if candidate_impl is not None:
+        impl = candidate_impl
+    else:
+        assert shell.mock_model is not None and spec is not None
+        impl = spec.build_impl(shell.mock_model)
+
+    factor = (
+        latency_factor_override
+        if latency_factor_override is not None
+        else (spec.mock_latency_factor if spec is not None else 1.0)
+    )
+
+    _, cand_counter_fn = shell.get_proxy_call_counters(block_id)
 
     # ------------------------------------------------------------------
-    # Tier 1: Single-block numerical check against FP32 Golden
+    # Tier 1: Single-block numerical check against FP32 Golden + Dead-Hook check
     # ------------------------------------------------------------------
     quick_tier = full_contexts[0].upper()
     golden_1 = shell.get_fp32_golden(quick_tier)
@@ -153,14 +229,51 @@ def run_tiered_gate(
 
     shell.hot_swap(
         version=variant_name,
-        block_id=spec.block_id,
+        block_id=block_id,
         impl_fn=impl,
-        weight_layout=spec.weight_layout,
+        weight_layout=weight_layout,
     )
+    t1_calls_before = cand_counter_fn()
     cand_1 = shell.run_decode_step(quick_tier)
+    t1_calls_delta = cand_counter_fn() - t1_calls_before
     shell.rollback_all()
 
-    bid = spec.block_id.value
+    bid = block_id.value
+    if t1_calls_delta != 1:
+        tiers_executed.append(
+            TierOutcome(
+                tier=1,
+                name="Single-Block FP32-Golden Numerical Gate",
+                passed=False,
+                summary=(
+                    f"Early-stopped at Tier 1 ({bid}): DEAD_HOOK — expected 1 candidate "
+                    f"proxy invocation, observed {t1_calls_delta}."
+                ),
+                details={
+                    "dead_hook": True,
+                    "expected_proxy_calls": 1,
+                    "observed_proxy_calls": t1_calls_delta,
+                },
+            )
+        )
+        return _finish(False, 1)
+
+    if (
+        bid not in cand_1.block_outputs
+        or bid not in ref_1.block_outputs
+        or bid not in golden_1.block_outputs
+    ):
+        tiers_executed.append(
+            TierOutcome(
+                tier=1,
+                name="Single-Block FP32-Golden Numerical Gate",
+                passed=False,
+                summary=f"Early-stopped at Tier 1 ({bid}): MISSING_BLOCK_OUTPUT for '{bid}'.",
+                details={"missing_block": bid},
+            )
+        )
+        return _finish(False, 1)
+
     blk_check = verifier.check_block_vector(
         bid,
         cand_vec=cand_1.block_outputs[bid],
@@ -177,7 +290,7 @@ def run_tiered_gate(
                 if blk_check.passed
                 else f"Early-stopped at Tier 1 ({bid}): {blk_check.reason}"
             ),
-            details=blk_check.to_dict(),
+            details={**blk_check.to_dict(), "observed_proxy_calls": t1_calls_delta},
         )
     )
     if not blk_check.passed:
@@ -198,30 +311,62 @@ def run_tiered_gate(
 
         return _override
 
-    shell.timer._mock_latency_fn = _make_lat_fn(quick_tier)
-    abba_quick = shell.run_abba_benchmark(
-        tier=quick_tier,
-        candidate_name=variant_name,
-        block_id=spec.block_id,
-        candidate_fn=impl,
-        steps_per_block=4,
-        abba_repeats=1,
-        weight_layout=spec.weight_layout,
+    if mock:
+        shell.replace_timer(
+            FrozenEventTimer(
+                backend="mock",
+                world_size=world_size,
+                mock_latency_fn=_make_lat_fn(quick_tier),
+            )
+        )
+    try:
+        abba_quick = shell.run_abba_benchmark(
+            tier=quick_tier,
+            candidate_name=variant_name,
+            block_id=block_id,
+            candidate_fn=impl,
+            steps_per_block=4,
+            abba_repeats=1,
+            weight_layout=weight_layout,
+        )
+    except StepCountMismatchError as exc:
+        tiers_executed.append(
+            TierOutcome(
+                tier=2,
+                name="Quick E2E Short-Step ABBA Speedup Gate",
+                passed=False,
+                summary=f"Early-stopped at Tier 2: DEAD_HOOK / step mismatch ({exc})",
+                details={"error": str(exc)},
+            )
+        )
+        return _finish(False, 2)
+
+    tier2_proxy_calls = shell.last_abba_candidate_proxy_calls
+    tier2_calls_ok = (
+        tier2_proxy_calls > 0 and tier2_proxy_calls == abba_quick.candidate.expected_steps
     )
-    tier2_ok = abba_quick.speedup >= min_speedup_tier2
+    tier2_ok = tier2_calls_ok and abba_quick.speedup >= min_speedup_tier2
     tiers_executed.append(
         TierOutcome(
             tier=2,
             name="Quick E2E Short-Step ABBA Speedup Gate",
             passed=tier2_ok,
             summary=(
-                f"Quick E2E ({quick_tier}) speedup={abba_quick.speedup:.4f}x >= {min_speedup_tier2:.4f}x."
+                f"Quick E2E ({quick_tier}) speedup={abba_quick.speedup:.4f}x >= {min_speedup_tier2:.4f}x "
+                f"(proxy_calls={tier2_proxy_calls}/{abba_quick.candidate.expected_steps})."
                 if tier2_ok
-                else f"Early-stopped at Tier 2: speedup {abba_quick.speedup:.4f}x < min_speedup {min_speedup_tier2:.4f}x."
+                else (
+                    f"Early-stopped at Tier 2: candidate proxy call mismatch "
+                    f"({tier2_proxy_calls} != {abba_quick.candidate.expected_steps})."
+                    if not tier2_calls_ok
+                    else f"Early-stopped at Tier 2: speedup {abba_quick.speedup:.4f}x < min_speedup {min_speedup_tier2:.4f}x."
+                )
             ),
             details={
                 "context_tier": quick_tier,
                 "min_speedup_required": min_speedup_tier2,
+                "candidate_proxy_calls": tier2_proxy_calls,
+                "expected_steps": abba_quick.candidate.expected_steps,
                 "abba": abba_quick.to_dict(),
             },
         )
@@ -237,31 +382,48 @@ def run_tiered_gate(
 
     for ctx in [c.upper() for c in full_contexts]:
         sol = compute_a3_sol_lower_bound(ctx, config=sol_config)
-        shell.timer._mock_latency_fn = _make_lat_fn(ctx)
+        if mock:
+            shell.replace_timer(
+                FrozenEventTimer(
+                    backend="mock",
+                    world_size=world_size,
+                    mock_latency_fn=_make_lat_fn(ctx),
+                )
+            )
 
         rt_checker = RuntimeTrustChecker()
-        rt_checker.snapshot_before()
+        try:
+            # P1-3: snapshot_before runs AFTER pre-timing warmup via on_post_warmup
+            abba_full = shell.run_abba_benchmark(
+                tier=ctx,
+                candidate_name=variant_name,
+                block_id=block_id,
+                candidate_fn=impl,
+                steps_per_block=6,
+                abba_repeats=2,
+                weight_layout=weight_layout,
+                on_post_warmup=rt_checker.snapshot_before,
+            )
+        except StepCountMismatchError as exc:
+            tier3_failures.append(f"[{ctx}:DeadHook] {exc}")
+            tier3_details[ctx] = {"passed": False, "error": str(exc)}
+            continue
 
-        abba_full = shell.run_abba_benchmark(
-            tier=ctx,
-            candidate_name=variant_name,
-            block_id=spec.block_id,
-            candidate_fn=impl,
-            steps_per_block=6,
-            abba_repeats=2,
-            weight_layout=spec.weight_layout,
-        )
+        # P1-1: Independently verify candidate proxy call_count delta (no self-comparison!)
+        observed_proxy_calls = shell.last_abba_candidate_proxy_calls
 
         # Evaluate 3D accuracy on this context tier
         golden_ctx = shell.get_fp32_golden(ctx)
         ref_ctx = shell.get_baseline_reference(ctx)
         shell.hot_swap(
             version=variant_name,
-            block_id=spec.block_id,
+            block_id=block_id,
             impl_fn=impl,
-            weight_layout=spec.weight_layout,
+            weight_layout=weight_layout,
         )
+        verify_calls_before = cand_counter_fn()
         cand_ctx = shell.run_decode_step(ctx)
+        verify_calls_delta = cand_counter_fn() - verify_calls_before
         shell.rollback_all()
 
         verify_3d = verifier.verify_decode_result(
@@ -273,14 +435,19 @@ def run_tiered_gate(
 
         rt_res = rt_checker.verify_after(
             expected_steps=abba_full.candidate.expected_steps,
-            executed_steps=abba_full.candidate.executed_steps,
+            executed_steps=observed_proxy_calls,
             outputs=cand_ctx.block_outputs,
             timer=shell.timer,
             measured_ms=abba_full.candidate.median_ms,
             sol_lower_bound_ms=sol.sol_lower_bound_ms,
         )
 
-        ctx_ok = verify_3d.passed and rt_res.passed
+        dead_verify = verify_calls_delta != 1
+        ctx_ok = verify_3d.passed and rt_res.passed and not dead_verify
+        if dead_verify:
+            tier3_failures.append(
+                f"[{ctx}:DeadHook] 3D verification step expected 1 candidate proxy call, observed {verify_calls_delta}"
+            )
         if not verify_3d.passed:
             tier3_failures.extend(f"[{ctx}] {r}" for r in verify_3d.failure_reasons)
         if not rt_res.passed:
@@ -294,6 +461,8 @@ def run_tiered_gate(
             "candidate_median_ms": round(abba_full.candidate.median_ms, 4),
             "baseline_median_ms": round(abba_full.baseline.median_ms, 4),
             "speedup": round(abba_full.speedup, 4),
+            "candidate_proxy_calls": observed_proxy_calls,
+            "expected_steps": abba_full.candidate.expected_steps,
             "sol_lower_bound_ms": round(sol.sol_lower_bound_ms, 4),
             "verify_3d": verify_3d.to_dict(),
             "runtime_trust": rt_res.to_dict(),
@@ -318,9 +487,18 @@ def run_tiered_gate(
 
 def render_gate_markdown(result: Mapping[str, Any]) -> str:
     verdict = "PASS" if result["overall_passed"] else f"FAIL (stopped at Tier {result['stopped_at_tier']})"
+    banner = (
+        "> **[SYNTHETIC MOCK — NOT HARDWARE VERIFIED / NOT APPROVABLE]**"
+        if not result.get("hardware_verified", False)
+        else "> **[HARDWARE NPU — HARDWARE VERIFIED]**"
+    )
     lines = [
         f"# Tiered Gate Report: `{result['variant']}` ({verdict})",
         "",
+        banner,
+        "",
+        f"- **Mode**: `{result['mode']}` | **Evidence Class**: `{result['evidence_class']}` | "
+        f"**Hardware Verified**: `{result['hardware_verified']}` | **Approvable**: `{result['approvable']}`",
         f"- **Target Block**: `{result['block_id']}`",
         f"- **Overall Verdict**: **{verdict}**",
         "",
@@ -341,29 +519,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--variant", type=str, required=True)
     parser.add_argument("--source-file", type=str, default=None)
     parser.add_argument("--min-speedup", type=float, default=1.005)
-    parser.add_argument("--latency-factor", type=float, default=None)
-    parser.add_argument("--latency-ms-override", type=float, default=None)
+    parser.add_argument(
+        "--latency-factor",
+        type=float,
+        default=None,
+        help="Mock-only synthetic latency multiplier (strictly forbidden without --mock).",
+    )
+    parser.add_argument(
+        "--latency-ms-override",
+        type=float,
+        default=None,
+        help="Mock-only synthetic latency override in ms (strictly forbidden without --mock).",
+    )
     parser.add_argument("--world-size", type=int, default=16)
     parser.add_argument("--contexts", type=str, default="1K,8K,32K,128K")
     parser.add_argument("--output-json", type=str, default=None)
     parser.add_argument("--output-md", type=str, default=None)
     args = parser.parse_args(argv)
 
+    if not args.mock and (
+        args.latency_factor is not None or args.latency_ms_override is not None
+    ):
+        print(
+            "ERROR: --latency-factor and --latency-ms-override are strictly forbidden "
+            "outside --mock mode.",
+            file=sys.stderr,
+        )
+        return 2
+
     source_override = (
         Path(args.source_file).read_text(encoding="utf-8") if args.source_file else None
     )
     contexts = [c.strip() for c in args.contexts.split(",") if c.strip()]
 
-    res = run_tiered_gate(
-        variant_name=args.variant,
-        source_code_override=source_override,
-        min_speedup_tier2=args.min_speedup,
-        latency_factor_override=args.latency_factor,
-        latency_ms_override=args.latency_ms_override,
-        world_size=args.world_size,
-        full_contexts=contexts,
-        mock=args.mock,
-    )
+    try:
+        res = run_tiered_gate(
+            variant_name=args.variant,
+            source_code_override=source_override,
+            min_speedup_tier2=args.min_speedup,
+            latency_factor_override=args.latency_factor,
+            latency_ms_override=args.latency_ms_override,
+            world_size=args.world_size,
+            full_contexts=contexts,
+            mock=args.mock,
+        )
+    except (ValueError, NPUHardwareRequiredError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     md = render_gate_markdown(res)
     if args.output_json:
         Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)

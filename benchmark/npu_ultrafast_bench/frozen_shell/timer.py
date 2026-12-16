@@ -149,9 +149,15 @@ class FrozenEventTimer:
 
         self._world_size = world_size
         self._mock_latency_fn = mock_latency_fn
+        # Freeze / seal mock_latency_fn identity & code and backend at construction
+        self._sealed_backend = self._backend
+        self._sealed_mock_latency_fn = mock_latency_fn
+        self._sealed_mock_latency_fn_id = id(mock_latency_fn) if mock_latency_fn is not None else None
+        self._sealed_mock_latency_code = getattr(mock_latency_fn, "__code__", None)
         # Record canonical bound code objects to detect monkey-patching at runtime
         self._measure_steps_code = FrozenEventTimer.measure_steps.__code__
         self._measure_abba_code = FrozenEventTimer.measure_abba.__code__
+        self._time_single_call_code = FrozenEventTimer._time_single_call_ms.__code__
 
     @property
     def backend(self) -> str:
@@ -162,12 +168,16 @@ class FrozenEventTimer:
         return self._world_size
 
     def verify_integrity(self) -> None:
-        """Verify timer methods and wall-clock reference have not been monkey-patched."""
+        """Verify timer methods, clock reference, and mock latency callback are untampered."""
         if time.perf_counter_ns is not self._SEALED_PERF_COUNTER:
             raise TimerIntegrityError(
                 "time.perf_counter_ns has been monkey-patched!"
             )
-        if "measure_steps" in self.__dict__ or "measure_abba" in self.__dict__:
+        if (
+            "measure_steps" in self.__dict__
+            or "measure_abba" in self.__dict__
+            or "_time_single_call_ms" in self.__dict__
+        ):
             raise TimerIntegrityError(
                 "FrozenEventTimer instance methods were overwritten via monkey-patch!"
             )
@@ -178,6 +188,33 @@ class FrozenEventTimer:
         if FrozenEventTimer.measure_abba.__code__ is not self._measure_abba_code:
             raise TimerIntegrityError(
                 "FrozenEventTimer.measure_abba class method was monkey-patched!"
+            )
+        if FrozenEventTimer._time_single_call_ms.__code__ is not self._time_single_call_code:
+            raise TimerIntegrityError(
+                "FrozenEventTimer._time_single_call_ms class method was monkey-patched!"
+            )
+        if self._backend != self._sealed_backend:
+            raise TimerIntegrityError(
+                f"FrozenEventTimer._backend tampered ({self._sealed_backend!r} -> {self._backend!r})!"
+            )
+        if self._mock_latency_fn is not self._sealed_mock_latency_fn:
+            raise TimerIntegrityError(
+                "FrozenEventTimer._mock_latency_fn was replaced or tampered with!"
+            )
+        if (
+            self._sealed_mock_latency_fn is not None
+            and id(self._mock_latency_fn) != self._sealed_mock_latency_fn_id
+        ):
+            raise TimerIntegrityError(
+                "FrozenEventTimer._mock_latency_fn object identity changed!"
+            )
+        if (
+            self._sealed_mock_latency_code is not None
+            and getattr(self._mock_latency_fn, "__code__", None)
+            is not self._sealed_mock_latency_code
+        ):
+            raise TimerIntegrityError(
+                "FrozenEventTimer._mock_latency_fn.__code__ was monkey-patched!"
             )
 
     def _time_single_call_ms(
@@ -261,6 +298,9 @@ class FrozenEventTimer:
 
             executed_steps += 1
             slowest_step_samples.append(max(step_rank_ms))
+
+        # Re-verify integrity after step execution to catch mid-run tampering
+        self.verify_integrity()
 
         if step_counter_fn is not None and count_before is not None:
             observed_delta = step_counter_fn() - count_before
@@ -388,6 +428,7 @@ class FrozenEventTimer:
 
         base_sum = _aggregate(baseline_label, a_samples, a_executed, a_rank_samples)
         cand_sum = _aggregate(candidate_label, b_samples, b_executed, b_rank_samples)
+        self.verify_integrity()
         speedup = (
             base_sum.median_ms / cand_sum.median_ms
             if cand_sum.median_ms > 0

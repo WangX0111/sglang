@@ -25,6 +25,16 @@ MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.82}"
 PAGE_SIZE="${PAGE_SIZE:-128}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-bfloat16}"
 
+# DSpark speculative decoding options (aligned with test_npu_deepseek_v4_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py)
+# Enables Dim3 real draft accept_length telemetry on A3 hardware.
+ENABLE_DSPARK_SPEC="${ENABLE_DSPARK_SPEC:-1}"
+SPECULATIVE_ALGORITHM="${SPECULATIVE_ALGORITHM:-DSPARK}"
+SPECULATIVE_DRAFT_MODEL_PATH="${SPECULATIVE_DRAFT_MODEL_PATH:-${MODEL_PATH}}"
+SPECULATIVE_DRAFT_MODEL_QUANTIZATION="${SPECULATIVE_DRAFT_MODEL_QUANTIZATION:-modelslim}"
+SPECULATIVE_DRAFT_ATTENTION_BACKEND="${SPECULATIVE_DRAFT_ATTENTION_BACKEND:-ascend}"
+SPECULATIVE_NUM_DRAFT_TOKENS="${SPECULATIVE_NUM_DRAFT_TOKENS:-6}"
+SPECULATIVE_DSPARK_BLOCK_SIZE="${SPECULATIVE_DSPARK_BLOCK_SIZE:-5}"
+
 # Phase 0 Guardrails:
 #  - --disable-radix-cache (prevents KV snapshot drift)
 #  - --cuda-graph-bs-decode 1 (minimal bucket for fast release/recapture)
@@ -48,6 +58,17 @@ CMD=(
   --cuda-graph-bs-decode "${CUDA_GRAPH_BS_DECODE}"
   --trust-remote-code
 )
+
+if [ "${ENABLE_DSPARK_SPEC}" = "1" ]; then
+  CMD+=(
+    --speculative-algorithm "${SPECULATIVE_ALGORITHM}"
+    --speculative-draft-model-path "${SPECULATIVE_DRAFT_MODEL_PATH}"
+    --speculative-draft-model-quantization "${SPECULATIVE_DRAFT_MODEL_QUANTIZATION}"
+    --speculative-draft-attention-backend "${SPECULATIVE_DRAFT_ATTENTION_BACKEND}"
+    --speculative-num-draft-tokens "${SPECULATIVE_NUM_DRAFT_TOKENS}"
+    --speculative-dspark-block-size "${SPECULATIVE_DSPARK_BLOCK_SIZE}"
+  )
+fi
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
   echo "[DRY_RUN] ${CMD[*]}"

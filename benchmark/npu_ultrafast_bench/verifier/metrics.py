@@ -42,6 +42,10 @@ class ThreeDimThresholds:
     spec_max_drop: float = 0.08
 
 
+def _safe_round(value: float, ndigits: int) -> Any:
+    return round(value, ndigits) if math.isfinite(value) else str(value)
+
+
 @dataclass(frozen=True)
 class BlockDistributionCheck:
     """Dimension 1 result for a single decode block."""
@@ -60,15 +64,11 @@ class BlockDistributionCheck:
         return {
             "block_id": self.block_id,
             "passed": self.passed,
-            "cand_median_dist": round(self.cand_median_dist, 8)
-            if math.isfinite(self.cand_median_dist)
-            else str(self.cand_median_dist),
-            "ref_median_dist": round(self.ref_median_dist, 8),
-            "calibrated_bound": round(self.calibrated_bound, 8),
-            "cand_max_dist": round(self.cand_max_dist, 8)
-            if math.isfinite(self.cand_max_dist)
-            else str(self.cand_max_dist),
-            "outlier_fraction": round(self.outlier_fraction, 6),
+            "cand_median_dist": _safe_round(self.cand_median_dist, 8),
+            "ref_median_dist": _safe_round(self.ref_median_dist, 8),
+            "calibrated_bound": _safe_round(self.calibrated_bound, 8),
+            "cand_max_dist": _safe_round(self.cand_max_dist, 8),
+            "outlier_fraction": _safe_round(self.outlier_fraction, 6),
             "has_non_finite": self.has_non_finite,
             "reason": self.reason,
         }
@@ -90,17 +90,11 @@ class LogprobDistributionCheck:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "passed": self.passed,
-            "cand_median_abs_diff": round(self.cand_median_abs_diff, 8)
-            if math.isfinite(self.cand_median_abs_diff)
-            else str(self.cand_median_abs_diff),
-            "ref_median_abs_diff": round(self.ref_median_abs_diff, 8),
-            "calibrated_median_bound": round(self.calibrated_median_bound, 8),
-            "cand_mean_abs_diff": round(self.cand_mean_abs_diff, 8)
-            if math.isfinite(self.cand_mean_abs_diff)
-            else str(self.cand_mean_abs_diff),
-            "js_divergence": round(self.js_divergence, 8)
-            if math.isfinite(self.js_divergence)
-            else str(self.js_divergence),
+            "cand_median_abs_diff": _safe_round(self.cand_median_abs_diff, 8),
+            "ref_median_abs_diff": _safe_round(self.ref_median_abs_diff, 8),
+            "calibrated_median_bound": _safe_round(self.calibrated_median_bound, 8),
+            "cand_mean_abs_diff": _safe_round(self.cand_mean_abs_diff, 8),
+            "js_divergence": _safe_round(self.js_divergence, 8),
             "has_non_finite": self.has_non_finite,
             "reason": self.reason,
         }
@@ -121,11 +115,11 @@ class SpeculativeAcceptCheck:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "passed": self.passed,
-            "golden_accept_len": round(self.golden_accept_len, 6),
-            "ref_accept_len": round(self.ref_accept_len, 6),
-            "cand_accept_len": round(self.cand_accept_len, 6),
-            "abs_drift_vs_ref": round(self.abs_drift_vs_ref, 6),
-            "drop_vs_ref": round(self.drop_vs_ref, 6),
+            "golden_accept_len": _safe_round(self.golden_accept_len, 6),
+            "ref_accept_len": _safe_round(self.ref_accept_len, 6),
+            "cand_accept_len": _safe_round(self.cand_accept_len, 6),
+            "abs_drift_vs_ref": _safe_round(self.abs_drift_vs_ref, 6),
+            "drop_vs_ref": _safe_round(self.drop_vs_ref, 6),
             "reason": self.reason,
         }
 
@@ -204,36 +198,81 @@ class ThreeDimVerifier:
         fp32_vec: Sequence[float],
     ) -> BlockDistributionCheck:
         """Dimension 1: verify a single block's output distribution against FP32 Golden."""
+        if len(cand_vec) == 0 or len(ref_vec) == 0 or len(fp32_vec) == 0:
+            return BlockDistributionCheck(
+                block_id=block_id,
+                passed=False,
+                cand_median_dist=float("nan"),
+                ref_median_dist=float("nan"),
+                calibrated_bound=0.0,
+                cand_max_dist=float("nan"),
+                outlier_fraction=1.0,
+                has_non_finite=False,
+                reason=(
+                    f"EMPTY_BLOCK_OUTPUT: Block {block_id} has empty vector "
+                    f"(cand={len(cand_vec)}, ref={len(ref_vec)}, fp32={len(fp32_vec)})"
+                ),
+            )
+
+        if not (len(cand_vec) == len(ref_vec) == len(fp32_vec)):
+            return BlockDistributionCheck(
+                block_id=block_id,
+                passed=False,
+                cand_median_dist=float("nan"),
+                ref_median_dist=float("nan"),
+                calibrated_bound=0.0,
+                cand_max_dist=float("nan"),
+                outlier_fraction=1.0,
+                has_non_finite=False,
+                reason=(
+                    f"SHAPE_MISMATCH: Block {block_id} length mismatch "
+                    f"(cand={len(cand_vec)}, ref={len(ref_vec)}, fp32={len(fp32_vec)})"
+                ),
+            )
+
+        if _has_non_finite(ref_vec) or _has_non_finite(fp32_vec):
+            return BlockDistributionCheck(
+                block_id=block_id,
+                passed=False,
+                cand_median_dist=float("nan"),
+                ref_median_dist=float("nan"),
+                calibrated_bound=0.0,
+                cand_max_dist=float("nan"),
+                outlier_fraction=1.0,
+                has_non_finite=True,
+                reason=f"NON_FINITE_REFERENCE: Reference/FP32 golden for block {block_id} contains NaN/Inf",
+            )
+
+        ref_dists = _abs_diffs(ref_vec, fp32_vec)
+        ref_med = float(statistics.median(ref_dists))
+        calibrated = (
+            ref_med * self.thresholds.block_median_scale
+            + self.thresholds.block_median_floor
+        )
+
         if _has_non_finite(cand_vec):
             return BlockDistributionCheck(
                 block_id=block_id,
                 passed=False,
                 cand_median_dist=float("nan"),
-                ref_median_dist=float(statistics.median(_abs_diffs(ref_vec, fp32_vec))),
-                calibrated_bound=0.0,
+                ref_median_dist=ref_med,
+                calibrated_bound=calibrated,
                 cand_max_dist=float("nan"),
                 outlier_fraction=1.0,
                 has_non_finite=True,
                 reason=f"Block {block_id} contains NaN/Inf values",
             )
 
-        ref_dists = _abs_diffs(ref_vec, fp32_vec)
         cand_dists = _abs_diffs(cand_vec, fp32_vec)
-
-        ref_med = float(statistics.median(ref_dists))
         cand_med = float(statistics.median(cand_dists))
-        cand_max = float(max(cand_dists)) if cand_dists else 0.0
-        calibrated = (
-            ref_med * self.thresholds.block_median_scale
-            + self.thresholds.block_median_floor
-        )
+        cand_max = float(max(cand_dists))
 
         # Outlier fraction allows rare Top-K tie-flips while blocking systemic errors
         outlier_thresh = max(
             self.thresholds.block_outlier_abs_threshold, calibrated * 3.0
         )
         outliers = sum(1 for d in cand_dists if d > outlier_thresh)
-        outlier_frac = outliers / len(cand_dists) if cand_dists else 0.0
+        outlier_frac = outliers / len(cand_dists)
 
         reasons: List[str] = []
         if cand_med > calibrated:
@@ -267,6 +306,48 @@ class ThreeDimVerifier:
         fp32_logprobs: Sequence[float],
     ) -> LogprobDistributionCheck:
         """Dimension 2: verify token logprob distribution against FP32 Golden."""
+        if len(cand_logprobs) == 0 or len(ref_logprobs) == 0 or len(fp32_logprobs) == 0:
+            return LogprobDistributionCheck(
+                passed=False,
+                cand_median_abs_diff=float("nan"),
+                ref_median_abs_diff=float("nan"),
+                calibrated_median_bound=0.0,
+                cand_mean_abs_diff=float("nan"),
+                js_divergence=float("nan"),
+                has_non_finite=False,
+                reason=(
+                    f"EMPTY_LOGPROBS: logprob vector is empty "
+                    f"(cand={len(cand_logprobs)}, ref={len(ref_logprobs)}, fp32={len(fp32_logprobs)})"
+                ),
+            )
+
+        if not (len(cand_logprobs) == len(ref_logprobs) == len(fp32_logprobs)):
+            return LogprobDistributionCheck(
+                passed=False,
+                cand_median_abs_diff=float("nan"),
+                ref_median_abs_diff=float("nan"),
+                calibrated_median_bound=0.0,
+                cand_mean_abs_diff=float("nan"),
+                js_divergence=float("nan"),
+                has_non_finite=False,
+                reason=(
+                    f"SHAPE_MISMATCH: logprob length mismatch "
+                    f"(cand={len(cand_logprobs)}, ref={len(ref_logprobs)}, fp32={len(fp32_logprobs)})"
+                ),
+            )
+
+        if _has_non_finite(ref_logprobs) or _has_non_finite(fp32_logprobs):
+            return LogprobDistributionCheck(
+                passed=False,
+                cand_median_abs_diff=float("nan"),
+                ref_median_abs_diff=float("nan"),
+                calibrated_median_bound=0.0,
+                cand_mean_abs_diff=float("nan"),
+                js_divergence=float("nan"),
+                has_non_finite=True,
+                reason="NON_FINITE_REFERENCE: Reference/FP32 golden logprobs contain NaN/Inf",
+            )
+
         ref_diffs = _abs_diffs(ref_logprobs, fp32_logprobs)
         ref_med = float(statistics.median(ref_diffs))
         calibrated = (
@@ -323,7 +404,11 @@ class ThreeDimVerifier:
         golden_accept_len: float,
     ) -> SpeculativeAcceptCheck:
         """Dimension 3: verify MTP / DSpark draft accept length does not drift or drop."""
-        if not math.isfinite(cand_accept_len):
+        if not (
+            math.isfinite(cand_accept_len)
+            and math.isfinite(ref_accept_len)
+            and math.isfinite(golden_accept_len)
+        ):
             return SpeculativeAcceptCheck(
                 passed=False,
                 golden_accept_len=golden_accept_len,
@@ -331,7 +416,17 @@ class ThreeDimVerifier:
                 cand_accept_len=cand_accept_len,
                 abs_drift_vs_ref=float("inf"),
                 drop_vs_ref=float("inf"),
-                reason="Candidate draft_accept_length is non-finite",
+                reason="INVALID_ACCEPT_LENGTH: draft_accept_length is non-finite",
+            )
+        if cand_accept_len < 0.0 or ref_accept_len < 0.0 or golden_accept_len < 0.0:
+            return SpeculativeAcceptCheck(
+                passed=False,
+                golden_accept_len=golden_accept_len,
+                ref_accept_len=ref_accept_len,
+                cand_accept_len=cand_accept_len,
+                abs_drift_vs_ref=abs(cand_accept_len - ref_accept_len),
+                drop_vs_ref=max(0.0, ref_accept_len - cand_accept_len),
+                reason="INVALID_ACCEPT_LENGTH: draft_accept_length must be >= 0",
             )
         abs_drift = abs(cand_accept_len - ref_accept_len)
         drop = max(0.0, ref_accept_len - cand_accept_len)
@@ -368,23 +463,52 @@ class ThreeDimVerifier:
         block_checks: Dict[str, BlockDistributionCheck] = {}
         failures: List[str] = []
 
-        for bid in blocks:
-            if (
-                bid in candidate.block_outputs
-                and bid in reference.block_outputs
-                and bid in fp32_golden.block_outputs
-            ):
-                chk = self.check_block_vector(
-                    bid,
-                    cand_vec=candidate.block_outputs[bid],
-                    ref_vec=reference.block_outputs[bid],
-                    fp32_vec=fp32_golden.block_outputs[bid],
-                )
+        if not blocks:
+            failures.append(
+                "[Dim1] MISSING_BLOCK_OUTPUT: checked_blocks must be non-empty"
+            )
+            block_dim_ok = False
+        else:
+            for bid in blocks:
+                missing_from = [
+                    who
+                    for who, mapping in (
+                        ("candidate", candidate.block_outputs),
+                        ("reference", reference.block_outputs),
+                        ("fp32_golden", fp32_golden.block_outputs),
+                    )
+                    if bid not in mapping
+                ]
+                if missing_from:
+                    chk = BlockDistributionCheck(
+                        block_id=bid,
+                        passed=False,
+                        cand_median_dist=float("nan"),
+                        ref_median_dist=float("nan"),
+                        calibrated_bound=0.0,
+                        cand_max_dist=float("nan"),
+                        outlier_fraction=1.0,
+                        has_non_finite=False,
+                        reason=(
+                            f"MISSING_BLOCK_OUTPUT: Block '{bid}' missing from "
+                            f"{', '.join(missing_from)}"
+                        ),
+                    )
+                else:
+                    chk = self.check_block_vector(
+                        bid,
+                        cand_vec=candidate.block_outputs[bid],
+                        ref_vec=reference.block_outputs[bid],
+                        fp32_vec=fp32_golden.block_outputs[bid],
+                    )
                 block_checks[bid] = chk
                 if not chk.passed:
                     failures.append(f"[Dim1:{bid}] {chk.reason}")
 
-        block_dim_ok = all(c.passed for c in block_checks.values())
+            block_dim_ok = (
+                len(block_checks) == len(blocks)
+                and all(c.passed for c in block_checks.values())
+            )
 
         lp_chk = self.check_logprobs(
             cand_logprobs=candidate.logprobs,

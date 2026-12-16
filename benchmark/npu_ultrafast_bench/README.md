@@ -8,30 +8,30 @@
 ## 1. Architecture Overview
 
 1. **`frozen_shell/`** — Frozen decode shell + weight-resident hot-swap runtime:
-   - `blocks.py`: 7-Block boundary contract (`KI`, `KD`, `KDH`, `KE`, `KA`, `KM`, `KH`, `KT`), `BlockRegistry` (register / activate / snapshot / one-click baseline rollback), `KAAttentionProxy` (lazy proxy for `DeepseekV4AscendAttnBackend` / `AscendAttnBackend` enforcing `SGLANG_NPU_USE_MLAPO`), and `KMMoEProxy` (Mode A `AscendRunnerCore.run()` expert-only swap; Mode B `FusedMoE.forward_impl()` comm-compute fusion bypass isomorphic to `forward_fuseep` / `run_mega_moe`).
+   - `blocks.py`: 7-Block boundary contract (`KI`, `KD`, `KDH`, `KE`, `KA`, `KM`, `KH`, `KT`) verified via AST against `python/sglang/`, `BlockRegistry` (register / activate / snapshot / one-click baseline rollback), `KAAttentionProxy` (distinguishes `DeepseekV4AscendAttnBackend.forward` / `_forward_low_ratio_attention` / `_forward_swa` / `_forward_compressed` from `AscendAttnBackend.forward_decode_graph`, refuses dead `forward_decode_graph` hooks on DSV4, tracks independent `candidate_call_count`, and enforces `SGLANG_NPU_USE_MLAPO`), and `KMMoEProxy` (Mode A `AscendRunnerCore.run()` expert-only swap; Mode B `FusedMoE.forward_impl()` comm-compute fusion bypass isomorphic to `forward_fuseep` / `run_mega_moe`).
    - `guards.py`: 5 hard engineering guards:
-     1. `ACLGraphSwapTransaction` (`release_decode_cuda_graph -> drop_elastic_cuda_graph_state -> recapture_decode_cuda_graph`, default bucket `cuda_graph_bs_decode=(1,)`);
+     1. `ACLGraphSwapTransaction` (binds real `ModelRunner.decode_cuda_graph_runner` & `eager_runner` to module-level `cuda_graph_setup.release_decode_cuda_graph` / `drop_elastic_cuda_graph_state` and `ModelRunner.recapture_decode_cuda_graph()`, default bucket `cuda_graph_bs_decode=(1,)`, strict fail-closed if any attribute/symbol is missing);
      2. `WeightLayoutGuard` (locks one layout among `FRACTAL_NZ` / `ND_ACL_DISABLED` / `ASCEND_FUSEEP` / `MEGA_MOE`, blocks cross-layout destructive swaps);
      3. `MultiRankSwapCoordinator` (`drain -> swap_handles -> barrier -> recapture` with automatic all-rank rollback on any single-rank failure);
      4. `KVSnapshotDriver` (enforces `--disable-radix-cache`, builds `1K / 8K / 32K / 128K` snapshots with 1 fixed scratch slot for `out_cache_loc`, freezes `seq_lens` / `seq_lens_cpu` / `input_ids` / `positions`, checks zero drift);
      5. `CompileJitterGuard` (forces `--enable-torch-compile=False` & `SGLANG_NPU_ENABLE_STATIC_KERNEL=0` in Phase 0, pins persistent `TRITON_CACHE_DIR`, enforces independent pre-timing warmup).
-   - `timer.py`: Evaluator-exclusive `FrozenEventTimer` (`torch_npu.npu.Event(enable_timing=True)` on NPU, high-precision CPU/Mock fallback locally), strict step-count check, slowest-rank aggregation, and **ABBA interleaved timing**.
-   - `runtime.py`: `ResidentDecodeShell` unifying all components, supporting lazy SGLang `ModelRunner` attachment and a complete pure-Python DeepSeek-V4.1-Flash CPU/Mock proxy loop.
+   - `timer.py`: Evaluator-exclusive `FrozenEventTimer` (`torch_npu.npu.Event(enable_timing=True)` on NPU, CPU/Mock fallback locally), sealed `_mock_latency_fn` identity/code integrity check, strict step-count check, slowest-rank aggregation, and **ABBA interleaved timing**.
+   - `runtime.py`: `ResidentDecodeShell` unifying all components, independent proxy `candidate_call_count` dead-hook detection, explicit `NPUHardwareRequiredError` (`NPU_HARDWARE_REQUIRED`) fail-fast contract in `BENCH_MODE=npu`, and a pure-Python DeepSeek-V4.1-Flash CPU/Mock surrogate.
 
-2. **`dev/`** — 4-piece harness-agnostic CLI acceleration toolkit:
-   - `resident_ab.py`: Resident weight-no-reload ABBA A/B engine (`--mock` supported locally).
-   - `tiered_gate.py`: 4-tier early-stop qualification gate (Tier 0 static trust + AST/compile -> Tier 1 single-block FP32 Golden -> Tier 2 quick E2E ABBA speedup -> Tier 3 full `1K/8K/32K/128K` + slowest-rank + 3D verification + runtime trust + A3 SOL redline).
-   - `npu_queue.py`: Cross-platform file-locked async job queue (`submit` / `status` / `wait` / `logs` / `cancel` / `run-next`) compatible with Windows and Linux.
-   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` into per-Block shares, AIC/AIV/MTE2/MTE3/Pipe Bubble/HCCL breakdown, and Atlas 800T A3 16-Die theoretical HBM+comm SOL lower bound.
+2. **`dev/`** — 4-piece harness-agnostic CLI acceleration toolkit (all JSON & Markdown reports embed explicit `mode`, `evidence_class`, `hardware_verified`, and `approvable` provenance metadata; latency injection flags `--latency-factor` / `--latency-ms-override` are strictly forbidden outside `--mock`):
+   - `resident_ab.py`: Resident weight-no-reload ABBA A/B engine (`--mock` locally; `NPU_HARDWARE_REQUIRED` fast-fail unless attached to a live A3 `ModelRunner`).
+   - `tiered_gate.py`: 4-tier early-stop qualification gate (Tier 0 static trust + AST/compile -> Tier 1 single-block FP32 Golden + dead-hook check -> Tier 2 quick E2E ABBA speedup -> Tier 3 full `1K/8K/32K/128K` + slowest-rank + independent proxy call count + 3D verification + post-warmup runtime trust + A3 SOL redline).
+   - `npu_queue.py`: Cross-platform file-locked async job queue (`submit` / `status` / `wait` / `logs` / `cancel` / `run-next` / `reap`) with PID liveness reaping, exclusive `--device-group` locks (`a3_16die` default), and process-group/tree termination.
+   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` (`utf-8-sig`/fallback encodings, `aicore_time(us)`/`aiv_time(us)` support, `--steps` per-step normalization, separate `unclassified` bucket, separated intra-op pipe utilization vs inter-op `pipe_bubble`) and computes Atlas 800T A3 16-Die theoretical HBM+comm SOL lower bound.
 
-3. **`verifier/`** — 3D FP32-Golden accuracy gate, static/runtime anti-cheat, and built-in **NPU Kernel Variant Zoo**:
-   - `metrics.py`: 3-dimensional FP32-Golden verification (Block median distance w/ tie-flip tolerance + Token logprob distribution + MTP/DSpark draft accept length stability).
-   - `trust_check.py`: Static AST/source anti-cheat + runtime anti-cheat (env diff, active thread delta, step count, `NaN/Inf`, timer integrity, and A3 SOL physical redline).
+3. **`verifier/`** — 3D FP32-Golden accuracy gate, hardened static/runtime anti-cheat, and built-in **NPU Kernel Variant Zoo**:
+   - `metrics.py`: 3-dimensional FP32-Golden verification (fail-closed on missing/empty/mismatched block outputs, logprobs, or accept lengths).
+   - `trust_check.py`: Hardened static AST anti-cheat (blocks `importlib`, `eval`/`exec`/`compile`, `sys.modules`, `getattr`/`setattr`/`delattr` reflection bypasses, `os.environ.__setitem__`/`putenv`/`unsetenv`, and `subprocess` `run`/`call`/`spawn*`/`exec*`) + runtime anti-cheat (Python + C-level CRT/libc `environ` diff, post-warmup thread leak check with NPU runtime whitelist, tensor/ndarray `NaN/Inf` + empty/unparseable fail-closed scan, timer integrity, and A3 SOL redline).
    - `variant_zoo.py`: 4 must-PASS legal variants + 4 must-FAIL illegal shortcuts + 6 adversarial anti-cheat test cases.
 
 4. **`a3_launch/`** — Atlas 800T A3 16-Die launch scripts & reserved 2-node 1P1D templates:
-   - `env_a3_16die.sh`, `launch_a3_16die_dsv41.sh`, `run_snapshot_and_ab.sh`
-   - `templates/1p1d_a3_ascend_disagg.yaml`, `templates/launch_1p1d_prefill_decode.sh`
+   - `env_a3_16die.sh`, `launch_a3_16die_dsv41.sh` (with DSpark speculative decoding flags aligned to upstream A3 1P1D test), `run_snapshot_and_ab.sh` (never silently falls back to mock CSV in `BENCH_MODE=npu`)
+   - `templates/1p1d_a3_ascend_disagg.yaml` + `templates/render_1p1d_launch.py` + `templates/launch_1p1d_prefill_decode.sh` (single-source YAML-driven launcher with zero config drift)
 
 ---
 
@@ -66,6 +66,7 @@ benchmark/npu_ultrafast_bench/
 │   ├── run_snapshot_and_ab.sh
 │   └── templates/
 │       ├── 1p1d_a3_ascend_disagg.yaml
+│       ├── render_1p1d_launch.py
 │       └── launch_1p1d_prefill_decode.sh
 └── tests/
     ├── __init__.py
@@ -96,37 +97,63 @@ python -m benchmark.npu_ultrafast_bench.dev.tiered_gate --mock --variant legal_f
 python -m benchmark.npu_ultrafast_bench.dev.tiered_gate --mock --variant illegal_drop_small_weight_experts
 
 # 4. msprof op_summary.csv -> Block + Pipe + Atlas 800T A3 16-Die SOL Report
-python -m benchmark.npu_ultrafast_bench.dev.msprof_sol --context 8K
+python -m benchmark.npu_ultrafast_bench.dev.msprof_sol --context 8K --steps 1
 
-# 5. Cross-platform file-locked async queue
-python -m benchmark.npu_ultrafast_bench.dev.npu_queue --queue-dir .tmp_queue submit --name demo -- python -c "print('hello npu queue')"
+# 5. Cross-platform file-locked async queue (with device-group lock & stale PID reap)
+python -m benchmark.npu_ultrafast_bench.dev.npu_queue --queue-dir .tmp_queue submit --name demo --device-group a3_16die -- python -c "print('hello npu queue')"
 python -m benchmark.npu_ultrafast_bench.dev.npu_queue --queue-dir .tmp_queue run-next
+python -m benchmark.npu_ultrafast_bench.dev.npu_queue --queue-dir .tmp_queue reap
 python -m benchmark.npu_ultrafast_bench.dev.npu_queue --queue-dir .tmp_queue status
+
+# 6. One-click mock workflow (all artifacts clearly marked synthetic_mock / approvable=false)
+BENCH_MODE=mock bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab.sh
 ```
+
+> **Evidence Provenance Notice**: All `--mock` / `BENCH_MODE=mock` reports are tagged with
+> `"mode": "mock"`, `"evidence_class": "synthetic_mock"`, `"hardware_verified": false`, `"approvable": false`
+> and a prominent Markdown banner. Synthetic mock runs validate harness correctness only and **cannot** be used as hardware approval evidence.
 
 ---
 
 ## 4. Atlas 800T A3 (Single-Node 8 Cards = 16 Dies) On-Board Runbook
 
+> **Honest Execution Status (`BENCH_MODE=npu`)**:
+> - `env_a3_16die.sh`, `launch_a3_16die_dsv41.sh`, and `templates/launch_1p1d_prefill_decode.sh` launch the real SGLang A3 16-Die server (with DSpark speculative decoding enabled by default for Dim3 `accept_length` telemetry).
+> - `resident_ab.py` and `tiered_gate.py` in `BENCH_MODE=npu` (without `--mock`) **cannot** run standalone on a CPU host or without an attached live SGLang `ModelRunner`: they fail fast with exit code `2` and structured `NPU_HARDWARE_REQUIRED` instructions explaining how to attach a live `ModelRunner`, FP32 Golden provider, and decode step driver via `ResidentDecodeShell.attach_sglang_runner(...)` inside the A3 worker process.
+> - `run_snapshot_and_ab.sh` in `BENCH_MODE=npu` **never** falls back to the built-in mock `op_summary.csv`: you must pass `MSPROF_TARGET_CMD` or a real `MSPROF_CSV` / `OP_SUMMARY_CSV` (or explicitly set `SKIP_MSPROF=1`).
+
 1. **Configure Environment**:
    ```bash
    source benchmark/npu_ultrafast_bench/a3_launch/env_a3_16die.sh
    ```
-2. **Launch Single-Node 16-Die DeepSeek-V4.1-Flash Server**:
+2. **Launch Single-Node 16-Die DeepSeek-V4.1-Flash Server (with DSpark Speculative Decoding)**:
    ```bash
    export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-W8A8
    export PORT=30000
    bash benchmark/npu_ultrafast_bench/a3_launch/launch_a3_16die_dsv41.sh
    ```
-   *(Use `DRY_RUN=1` to inspect the resolved launch command before starting.)*
-3. **Run Snapshot + ABBA + Tiered Gate + `msprof` SOL Pipeline**:
-   ```bash
-   BENCH_MODE=npu bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab.sh
+   *(Use `DRY_RUN=1` to inspect the resolved launch command; set `ENABLE_DSPARK_SPEC=0` to disable DSpark.)*
+3. **Attach Live A3 `ModelRunner` in Python (Resident Hot-Swap Driver Contract)**:
+   ```python
+   from benchmark.npu_ultrafast_bench.frozen_shell.runtime import ResidentDecodeShell, ShellConfig
+   shell = ResidentDecodeShell(ShellConfig(world_size=16, mock=False))
+   shell.attach_sglang_runner(
+       model_runner,                # real SGLang ModelRunner (exposes decode_cuda_graph_runner, eager_runner, recapture_decode_cuda_graph)
+       attn_backend=attn_backend,   # DeepseekV4AscendAttnBackend -> auto-hooks .forward (or pass ka_hook_method="_forward_low_ratio_attention")
+       moe_target=moe_runner_core,  # AscendRunnerCore (Mode A) or FusedMoE (Mode B)
+       golden_provider=fp32_golden_fn,
+       decode_step_fn=live_decode_step_fn,
+   )
    ```
-4. **Reserved 2-Node 1P1D Extension (`--disaggregation-transfer-backend ascend`)**:
-   - Inspect `a3_launch/templates/1p1d_a3_ascend_disagg.yaml`.
+4. **Analyze Real CANN `msprof` `op_summary.csv` (Multi-Step Normalized)**:
+   ```bash
+   python3 -m benchmark.npu_ultrafast_bench.dev.msprof_sol \
+     --csv /path/to/msprof/op_summary.csv --mode npu --steps 10 --context 8K --num-dies 16
+   ```
+5. **Reserved 2-Node 1P1D Extension (`--disaggregation-transfer-backend ascend`)**:
+   - Single source of truth: `a3_launch/templates/1p1d_a3_ascend_disagg.yaml` (parsed directly by `render_1p1d_launch.py` inside `launch_1p1d_prefill_decode.sh`).
    - Set `ASCEND_MF_STORE_URL=tcp://<PREFILL_IP>:24680` and `ASCEND_MF_TRANSFER_PROTOCOL=sdma` (intra-supernode) or `device_rdma` (cross-node).
-   - Launch `ROLE=prefill` and `ROLE=decode` using `a3_launch/templates/launch_1p1d_prefill_decode.sh`.
+   - Launch `ROLE=prefill` (`DEEPEP_HCCL_BUFFSIZE=2600`, `--attn-dp-size 4`, `--enable-prefill-cp`) and `ROLE=decode` (`DEEPEP_HCCL_BUFFSIZE=1200`, `--attn-dp-size 16`, `--cuda-graph-bs-decode 1`) using `a3_launch/templates/launch_1p1d_prefill_decode.sh`.
 
 ---
 

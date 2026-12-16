@@ -42,16 +42,21 @@ def test_resident_ab_cli_mock_end_to_end(tmp_path: Path) -> None:
 
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["mode"] == "mock"
+    assert data["evidence_class"] == "synthetic_mock"
+    assert data["hardware_verified"] is False
+    assert data["approvable"] is False
     assert data["world_size"] == 16
     assert data["weight_load_count"] == 1  # Zero weight reload
     assert len(data["comparisons"]) == 4  # 2 contexts x 2 variants
     for row in data["comparisons"]:
         assert row["abba_schedule"] == ["A", "B", "B", "A", "A", "B", "B", "A"]
+        assert row["candidate_proxy_calls"] == 16  # 2 repeats * 2 B-blocks * 4 steps
         assert row["speedup"] > 1.0
         assert row["sol_lower_bound_ms"] > 1.0
 
     md_text = out_md.read_text(encoding="utf-8")
     assert "Resident Decode ABBA Benchmark Report" in md_text
+    assert "SYNTHETIC MOCK" in md_text and "NOT APPROVABLE" in md_text
     assert "legal_fp_reassoc_accum" in md_text
 
 
@@ -147,10 +152,17 @@ def test_tiered_gate_early_stop_all_four_tiers(tmp_path: Path) -> None:
     )
     assert rc_pass == 0
     d_pass = json.loads(out_pass.read_text(encoding="utf-8"))
+    assert d_pass["mode"] == "mock"
+    assert d_pass["evidence_class"] == "synthetic_mock"
+    assert d_pass["hardware_verified"] is False
+    assert d_pass["approvable"] is False
     assert d_pass["overall_passed"] is True
     assert d_pass["stopped_at_tier"] is None
     assert [t["tier"] for t in d_pass["tiers_executed"]] == [0, 1, 2, 3]
     assert set(d_pass["tiers_executed"][3]["details"]["contexts"].keys()) == {"1K", "8K", "32K", "128K"}
+    # P1-1: Independent proxy call count matches expected_steps
+    for ctx_detail in d_pass["tiers_executed"][3]["details"]["contexts"].values():
+        assert ctx_detail["candidate_proxy_calls"] == ctx_detail["expected_steps"] == 24
 
 
 def test_npu_queue_submit_run_wait_logs_and_cancel(tmp_path: Path, capsys) -> None:
@@ -240,8 +252,15 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
     assert out_json.exists() and out_md.exists()
 
     summary = json.loads(out_json.read_text(encoding="utf-8"))
+    assert summary["mode"] == "mock"
+    assert summary["evidence_class"] == "synthetic_mock"
+    assert summary["hardware_verified"] is False
+    assert summary["approvable"] is False
     assert summary["num_ops"] >= 15
-    assert set(summary["block_breakdown"].keys()) == {b.value for b in BlockId}
+    assert set(summary["block_breakdown"].keys()) == {b.value for b in BlockId} | {
+        msprof_sol.UNCLASSIFIED_BUCKET
+    }
+    assert summary["block_breakdown"][msprof_sol.UNCLASSIFIED_BUCKET]["op_count"] == 0
     # Every block in the mock DSV4.1-Flash CSV has positive duration
     for bid in BlockId:
         assert summary["block_breakdown"][bid.value]["duration_us"] > 0.0
@@ -254,6 +273,8 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
     assert hw["pipe_bubble_us"] > 0.0
     assert hw["hccl_total_us"] > 0.0
     assert hw["hccl_wait_us"] > 0.0
+    assert "intra_op_pipe_util_pct" in hw
+    assert "timeline_partition_us" in hw
 
     # SOL lower bound increases monotonically from 1K -> 8K -> 32K -> 128K
     sol_1k = msprof_sol.compute_a3_sol_lower_bound("1K").sol_lower_bound_ms
@@ -263,6 +284,154 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
     assert 0.5 < sol_1k < sol_8k < sol_32k < sol_128k
 
     md = out_md.read_text(encoding="utf-8")
+    assert "SYNTHETIC MOCK" in md and "NOT APPROVABLE" in md
     assert "Atlas 800T A3 (16 Dies)" in md
     assert "AIC (Cube Compute)" in md
     assert "MTE2" in md and "MTE3" in md and "HCCL" in md
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-2 Regression Tests (P0-6, P0-7, P1-4, P1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_6_latency_injection_rejected_outside_mock_mode(capsys) -> None:
+    rc_ab = resident_ab.main(["--latency-factor", "0.5", "--contexts", "1K"])
+    assert rc_ab != 0
+    assert "forbidden outside --mock" in capsys.readouterr().err
+
+    rc_ab2 = resident_ab.main(["--latency-ms-override", "1.0", "--contexts", "1K"])
+    assert rc_ab2 != 0
+    assert "forbidden outside --mock" in capsys.readouterr().err
+
+    rc_gt = tiered_gate.main(
+        ["--variant", "legal_fp_reassoc_accum", "--latency-factor", "0.5"]
+    )
+    assert rc_gt != 0
+    assert "forbidden outside --mock" in capsys.readouterr().err
+
+    rc_gt2 = tiered_gate.main(
+        ["--variant", "legal_fp_reassoc_accum", "--latency-ms-override", "2.0"]
+    )
+    assert rc_gt2 != 0
+    assert "forbidden outside --mock" in capsys.readouterr().err
+
+
+def test_p0_7_npu_mode_cli_fails_fast_with_npu_hardware_required(capsys) -> None:
+    rc_ab = resident_ab.main(["--contexts", "1K"])
+    assert rc_ab == 2
+    assert "NPU_HARDWARE_REQUIRED" in capsys.readouterr().err
+
+    rc_gt = tiered_gate.main(["--variant", "legal_fp_reassoc_accum", "--contexts", "1K"])
+    assert rc_gt == 2
+    assert "NPU_HARDWARE_REQUIRED" in capsys.readouterr().err
+
+
+def test_p1_4_npu_queue_reap_stale_pid_and_device_group_exclusive_lock(
+    tmp_path: Path, capsys
+) -> None:
+    qdir = tmp_path / "queue_p1_4"
+    q = npu_queue.NPUJobQueue(qdir)
+
+    # 1. Submit a job and artificially simulate a crashed running job holding a3_16die lock
+    stale = q.submit([sys.executable, "-c", "print('stale')"], name="stale_job", device_group="a3_16die")
+    next_job = q.submit([sys.executable, "-c", "print('after_reap')"], name="next_job", device_group="a3_16die")
+
+    with npu_queue._file_lock(q.lock_path):
+        state = q._read_state_unlocked()
+        # Use a dead PID (spawn a tiny child and wait for it to exit so its PID is guaranteed dead)
+        dead_proc = npu_queue.subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait()
+        dead_pid = dead_proc.pid
+        state["jobs"][stale["job_id"]]["status"] = "running"
+        state["jobs"][stale["job_id"]]["pid"] = dead_pid
+        state["jobs"][stale["job_id"]]["runner_pid"] = dead_pid
+        state["device_locks"]["a3_16die"] = {
+            "job_id": stale["job_id"],
+            "pid": dead_pid,
+            "runner_pid": dead_pid,
+        }
+        q._write_state_unlocked(state)
+
+    # CLI reap must reclaim stale running job and release device lock
+    assert npu_queue.main(["--queue-dir", str(qdir), "reap"]) == 0
+    reaped = json.loads(capsys.readouterr().out)
+    assert len(reaped) == 1
+    assert reaped[0]["job_id"] == stale["job_id"]
+    assert reaped[0]["status"] == "failed"
+    assert reaped[0]["reaped"] is True
+
+    # Now next_job on a3_16die runs cleanly
+    ran = q.run_next()
+    assert ran is not None and ran["job_id"] == next_job["job_id"] and ran["status"] == "succeeded"
+
+    # 2. Verify live device-group lock blocks concurrent job on same device_group, allows other group
+    alive_pid = npu_queue.os.getpid()
+    j_busy_target = q.submit([sys.executable, "-c", "print('blocked')"], device_group="a3_16die")
+    j_other_group = q.submit([sys.executable, "-c", "print('other_ok')"], device_group="a3_16die_node2")
+    with npu_queue._file_lock(q.lock_path):
+        state = q._read_state_unlocked()
+        state["jobs"]["fake-alive-owner"] = {
+            "job_id": "fake-alive-owner",
+            "status": "running",
+            "device_group": "a3_16die",
+            "pid": alive_pid,
+            "runner_pid": alive_pid,
+            "created_at": 0.0,
+        }
+        state["device_locks"]["a3_16die"] = {
+            "job_id": "fake-alive-owner",
+            "pid": alive_pid,
+            "runner_pid": alive_pid,
+        }
+        q._write_state_unlocked(state)
+
+    # Requesting a3_16die returns None because fake-alive-owner holds the group lock
+    assert q.run_next(device_group="a3_16die") is None
+    assert q.status(j_busy_target["job_id"])["status"] == "queued"
+
+    # Meanwhile a different device_group executes immediately
+    ran_other = q.run_next()
+    assert ran_other is not None and ran_other["job_id"] == j_other_group["job_id"]
+    assert ran_other["status"] == "succeeded"
+
+
+def test_p1_5_msprof_sol_steps_aicore_time_unclassified_and_utf8_bom(tmp_path: Path) -> None:
+    csv_path = tmp_path / "real_cann_op_summary.csv"
+    csv_content = (
+        "Op Name,OP Type,Task Type,Task Start Time(us),aicore_time(us),aiv_time(us),"
+        "Task Wait Time(us),aic_mac_ratio,aiv_vec_ratio,aic_mte2_ratio,aic_mte3_ratio\n"
+        "layer0_attn_FusedInferAttentionScoreV2,FusedInferAttentionScoreV2,MIX_AIC,1000.0,8000.0,6000.0,40.0,0.5,0.4,0.7,0.2\n"
+        "layer0_moe_GroupedMatmulV4,GroupedMatmulV4,AI_CORE,9100.0,10000.0,0.0,50.0,0.6,0.0,0.8,0.2\n"
+        "CustomMysteryUnknownOp,MysteryOp,AI_VECTOR_CORE,19200.0,0.0,800.0,10.0,0.0,0.5,0.3,0.1\n"
+    )
+    # Write with UTF-8 BOM (utf-8-sig)
+    csv_path.write_bytes(b"\xef\xbb\xbf" + csv_content.encode("utf-8"))
+
+    summary = msprof_sol.analyze_op_summary_csv(
+        csv_path, context_tier="8K", steps=4, mode="auto"
+    )
+    assert summary["mode"] == "npu"
+    assert summary["evidence_class"] == "hardware_npu"
+    assert summary["hardware_verified"] is True
+    assert summary["approvable"] is True
+    assert summary["csv_encoding"] == "utf-8-sig"
+    assert summary["steps"] == 4
+    # Wall span = (19200 + 800) - 1000 = 19000 us -> total 19.0 ms -> per-step = 4.75 ms
+    assert abs(summary["total_wall_span_ms"] - 19.0) < 1e-3
+    assert abs(summary["measured_step_ms"] - 4.75) < 1e-3
+
+    # Unrecognized operator MUST go into 'unclassified', NOT silently into KD
+    assert summary["block_breakdown"]["unclassified"]["op_count"] == 1
+    assert summary["block_breakdown"]["unclassified"]["duration_us"] == 800.0
+    assert summary["block_breakdown"]["KD"]["op_count"] == 0
+
+    hw = summary["hardware_breakdown"]
+    assert hw["aicore_time_us"] == 18000.0
+    assert hw["aiv_time_us"] == 6800.0
+    assert hw["timeline_gap_us"] == 200.0  # (9100-9000) + (19200-19100)
+    assert hw["intra_op_pipe_util_pct"]["aic_pct"] > 0.0
+    assert hw["timeline_partition_us"]["inter_op_gap_us"] == 200.0
+
+    md = msprof_sol.render_markdown_report(summary)
+    assert "HARDWARE NPU — HARDWARE VERIFIED" in md

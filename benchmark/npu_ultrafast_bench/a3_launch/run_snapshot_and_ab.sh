@@ -46,22 +46,54 @@ python3 -m benchmark.npu_ultrafast_bench.dev.tiered_gate \
   --output-md "${OUT_DIR}/tiered_gate_${GATE_VARIANT}.md"
 
 echo "=== [Step 3/3] msprof Capture & Atlas 800T A3 16-Die SOL Analysis ==="
-OP_SUMMARY_CSV="${OP_SUMMARY_CSV:-${REPO_ROOT}/benchmark/npu_ultrafast_bench/dev/sample_data/dsv41_decode_mock_op_summary.csv}"
-if [ "${BENCH_MODE}" = "npu" ] && command -v msprof >/dev/null 2>&1 && [ -n "${MSPROF_TARGET_CMD:-}" ]; then
-  MSPROF_OUT="${OUT_DIR}/msprof_raw"
-  mkdir -p "${MSPROF_OUT}"
-  msprof --output="${MSPROF_OUT}" --application="${MSPROF_TARGET_CMD}" --aic-metrics=PipeUtilization
-  FOUND_CSV="$(find "${MSPROF_OUT}" -name 'op_summary*.csv' | head -n 1 || true)"
-  if [ -n "${FOUND_CSV}" ]; then
-    OP_SUMMARY_CSV="${FOUND_CSV}"
-  fi
-fi
+MSPROF_STEPS="${MSPROF_STEPS:-1}"
+SKIP_MSPROF="${SKIP_MSPROF:-0}"
+SAMPLE_MOCK_CSV="${REPO_ROOT}/benchmark/npu_ultrafast_bench/dev/sample_data/dsv41_decode_mock_op_summary.csv"
 
-python3 -m benchmark.npu_ultrafast_bench.dev.msprof_sol \
-  --csv "${OP_SUMMARY_CSV}" \
-  --context 8K \
-  --num-dies "${TP_SIZE:-16}" \
-  --output-json "${OUT_DIR}/msprof_sol_8k.json" \
-  --output-md "${OUT_DIR}/msprof_sol_8k.md"
+if [ "${BENCH_MODE}" = "npu" ]; then
+  if [ "${SKIP_MSPROF}" = "1" ]; then
+    echo "[run_snapshot_and_ab] SKIP_MSPROF=1: msprof collection explicitly skipped; no hardware msprof_sol report generated."
+  else
+    TARGET_CSV="${MSPROF_CSV:-${OP_SUMMARY_CSV:-}}"
+    if [ -z "${TARGET_CSV}" ] && [ -n "${MSPROF_TARGET_CMD:-}" ]; then
+      if ! command -v msprof >/dev/null 2>&1; then
+        echo "ERROR: BENCH_MODE=npu requested msprof capture (MSPROF_TARGET_CMD set), but 'msprof' binary was not found in PATH." >&2
+        exit 2
+      fi
+      MSPROF_OUT="${OUT_DIR}/msprof_raw"
+      mkdir -p "${MSPROF_OUT}"
+      msprof --output="${MSPROF_OUT}" --application="${MSPROF_TARGET_CMD}" --aic-metrics=PipeUtilization
+      TARGET_CSV="$(find "${MSPROF_OUT}" -name 'op_summary*.csv' | head -n 1 || true)"
+      if [ -z "${TARGET_CSV}" ]; then
+        echo "ERROR: msprof finished but no op_summary*.csv was produced under ${MSPROF_OUT}. Refusing to fall back to synthetic mock CSV." >&2
+        exit 2
+      fi
+    fi
+
+    if [ -z "${TARGET_CSV}" ]; then
+      echo "ERROR: BENCH_MODE=npu requires MSPROF_TARGET_CMD or a real MSPROF_CSV / OP_SUMMARY_CSV (or set SKIP_MSPROF=1 to explicitly skip). Refusing to fall back to built-in synthetic mock CSV." >&2
+      exit 2
+    fi
+
+    python3 -m benchmark.npu_ultrafast_bench.dev.msprof_sol \
+      --csv "${TARGET_CSV}" \
+      --mode npu \
+      --steps "${MSPROF_STEPS}" \
+      --context 8K \
+      --num-dies "${TP_SIZE:-16}" \
+      --output-json "${OUT_DIR}/msprof_sol_8k.json" \
+      --output-md "${OUT_DIR}/msprof_sol_8k.md"
+  fi
+else
+  OP_SUMMARY_CSV="${OP_SUMMARY_CSV:-${SAMPLE_MOCK_CSV}}"
+  python3 -m benchmark.npu_ultrafast_bench.dev.msprof_sol \
+    --csv "${OP_SUMMARY_CSV}" \
+    --mode mock \
+    --steps "${MSPROF_STEPS}" \
+    --context 8K \
+    --num-dies "${TP_SIZE:-16}" \
+    --output-json "${OUT_DIR}/msprof_sol_8k.json" \
+    --output-md "${OUT_DIR}/msprof_sol_8k.md"
+fi
 
 echo "[run_snapshot_and_ab] Artifacts written to ${OUT_DIR}"

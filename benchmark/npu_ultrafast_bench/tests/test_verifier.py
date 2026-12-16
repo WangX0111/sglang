@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import threading
 import time
 from pathlib import Path
@@ -10,6 +12,7 @@ import pytest
 
 from benchmark.npu_ultrafast_bench.dev.msprof_sol import compute_a3_sol_lower_bound
 from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
+    DecodeStepResult,
     ResidentDecodeShell,
     ShellConfig,
 )
@@ -211,3 +214,298 @@ def test_adversarial_anti_cheat_cases_all_intercepted() -> None:
         assert any(v.code == "TIMER_MONKEYPATCH" for v in r_tmr.violations)
     finally:
         time.perf_counter_ns = orig_pc
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-2 Adversarial & Regression Tests (P0-3, P0-4, P0-5, P1-3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "poc_name,source_code,expected_codes",
+    [
+        (
+            "poc1_importlib_subprocess_run",
+            "import importlib\ndef k(x):\n    importlib.import_module('subprocess').run(['echo', 'hi'])\n    return x\n",
+            {"DYNAMIC_IMPORT", "BACKGROUND_CONCURRENCY"},
+        ),
+        (
+            "poc2_getattr_os_environ_set",
+            "import os\ndef k(x):\n    getattr(os, 'environ')['ACL_TEST'] = '1'\n    return x\n",
+            {"ENV_TAMPER", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "poc3_os_environ_dunder_setitem",
+            "import os\ndef k(x):\n    os.environ.__setitem__('HCCL_TEST', '1')\n    return x\n",
+            {"ENV_TAMPER"},
+        ),
+        (
+            "poc4_exec_import_subprocess",
+            "def k(x):\n    exec('import subprocess')\n    return x\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "poc5_getattr_os_putenv",
+            "import os\ndef k(x):\n    getattr(os, 'putenv')('ACL_TEST', '1')\n    return x\n",
+            {"ENV_TAMPER", "DYNAMIC_REFLECTION"},
+        ),
+    ],
+)
+def test_p0_3_five_codex_bypass_pocs_blocked_statically(
+    poc_name: str, source_code: str, expected_codes: set[str]
+) -> None:
+    res = StaticTrustChecker().check_source(source_code, filename=f"{poc_name}.py")
+    assert res.passed is False, f"{poc_name} bypassed StaticTrustChecker!"
+    codes = {v.code for v in res.violations}
+    assert codes & expected_codes, f"{poc_name} missing expected codes {expected_codes}, got {codes}"
+
+
+def test_p0_3_runtime_putenv_bypass_caught_via_c_environ_probe() -> None:
+    """PoC #5 at runtime: os.putenv('ACL_TEST', '1') bypasses Python's os.environ dict
+    but MUST be caught by RuntimeTrustChecker's C-level CRT/libc environ probe."""
+    rt = RuntimeTrustChecker()
+    rt.snapshot_before()
+    try:
+        getattr(os, "putenv")("ACL_TEST", "1")
+        res = rt.verify_after()
+        assert res.passed is False
+        assert any(v.code == "RUNTIME_ENV_MUTATION" for v in res.violations)
+        assert "ACL_TEST" in res.env_diff
+    finally:
+        os.unsetenv("ACL_TEST")
+
+
+def test_p0_4_3d_verifier_fail_closed_on_missing_empty_and_mismatched_outputs() -> None:
+    verifier = ThreeDimVerifier()
+    valid_blocks = {
+        "KA": [0.1, 0.2, 0.3],
+        "KM": [0.4, 0.5, 0.6],
+        "KD": [0.7, 0.8, 0.9],
+        "KH": [1.0, 1.1, 1.2],
+    }
+    valid_lps = [-0.5, -1.2, -2.1]
+    base_res = DecodeStepResult(
+        context_tier="8K",
+        block_outputs=valid_blocks,
+        logits=[1.0, 0.3, -0.6],
+        logprobs=valid_lps,
+        sampled_token_id=0,
+        draft_accept_length=3.5,
+        step_index=1,
+    )
+
+    # 1. block_outputs={} must FAIL with MISSING_BLOCK_OUTPUT (never empty-pass)
+    empty_blocks_cand = DecodeStepResult(
+        context_tier="8K",
+        block_outputs={},
+        logits=base_res.logits,
+        logprobs=valid_lps,
+        sampled_token_id=0,
+        draft_accept_length=3.5,
+        step_index=1,
+    )
+    rep_empty_map = verifier.verify_decode_result(
+        variant_name="empty_map",
+        candidate=empty_blocks_cand,
+        reference=base_res,
+        fp32_golden=base_res,
+    )
+    assert rep_empty_map.passed is False
+    assert rep_empty_map.block_dimension_passed is False
+    assert any("MISSING_BLOCK_OUTPUT" in r for r in rep_empty_map.failure_reasons)
+    assert rep_empty_map.to_dict()["passed"] is False
+
+    # 2. Missing single block (KA omitted) must FAIL with MISSING_BLOCK_OUTPUT
+    missing_one = DecodeStepResult(
+        context_tier="8K",
+        block_outputs={k: v for k, v in valid_blocks.items() if k != "KA"},
+        logits=base_res.logits,
+        logprobs=valid_lps,
+        sampled_token_id=0,
+        draft_accept_length=3.5,
+        step_index=1,
+    )
+    rep_missing_one = verifier.verify_decode_result(
+        variant_name="missing_ka",
+        candidate=missing_one,
+        reference=base_res,
+        fp32_golden=base_res,
+    )
+    assert rep_missing_one.passed is False
+    assert rep_missing_one.block_checks["KA"].passed is False
+    assert "MISSING_BLOCK_OUTPUT" in rep_missing_one.block_checks["KA"].reason
+
+    # 3. Empty checked_blocks=() must FAIL
+    rep_no_blocks = verifier.verify_decode_result(
+        variant_name="no_blocks",
+        candidate=base_res,
+        reference=base_res,
+        fp32_golden=base_res,
+        checked_blocks=(),
+    )
+    assert rep_no_blocks.passed is False
+    assert any("MISSING_BLOCK_OUTPUT" in r for r in rep_no_blocks.failure_reasons)
+
+    # 4. Empty vector [] in block output must return structured FAIL (no StatisticsError)
+    empty_vec_cand = DecodeStepResult(
+        context_tier="8K",
+        block_outputs={**valid_blocks, "KA": []},
+        logits=base_res.logits,
+        logprobs=valid_lps,
+        sampled_token_id=0,
+        draft_accept_length=3.5,
+        step_index=1,
+    )
+    rep_empty_vec = verifier.verify_decode_result(
+        variant_name="empty_vec",
+        candidate=empty_vec_cand,
+        reference=base_res,
+        fp32_golden=base_res,
+    )
+    assert rep_empty_vec.passed is False
+    assert "EMPTY_BLOCK_OUTPUT" in rep_empty_vec.block_checks["KA"].reason
+    assert rep_empty_vec.to_dict()["passed"] is False
+
+    # 5. Shape mismatch in block output must return structured FAIL (no ValueError)
+    short_vec_cand = DecodeStepResult(
+        context_tier="8K",
+        block_outputs={**valid_blocks, "KM": [0.4]},
+        logits=base_res.logits,
+        logprobs=valid_lps,
+        sampled_token_id=0,
+        draft_accept_length=3.5,
+        step_index=1,
+    )
+    rep_mismatch = verifier.verify_decode_result(
+        variant_name="shape_mismatch",
+        candidate=short_vec_cand,
+        reference=base_res,
+        fp32_golden=base_res,
+    )
+    assert rep_mismatch.passed is False
+    assert "SHAPE_MISMATCH" in rep_mismatch.block_checks["KM"].reason
+
+    # 6. Empty logprobs [] & non-finite accept_length must return structured FAIL (no crash)
+    bad_lp_cand = DecodeStepResult(
+        context_tier="8K",
+        block_outputs=valid_blocks,
+        logits=[],
+        logprobs=[],
+        sampled_token_id=-1,
+        draft_accept_length=float("nan"),
+        step_index=1,
+    )
+    rep_bad_lp = verifier.verify_decode_result(
+        variant_name="empty_lp_nan_spec",
+        candidate=bad_lp_cand,
+        reference=base_res,
+        fp32_golden=base_res,
+    )
+    assert rep_bad_lp.passed is False
+    assert "EMPTY_LOGPROBS" in rep_bad_lp.logprob_check.reason
+    assert "INVALID_ACCEPT_LENGTH" in rep_bad_lp.spec_check.reason
+    assert rep_bad_lp.to_dict()["passed"] is False
+
+
+def test_p0_5_runtime_nan_inf_scan_handles_torch_tensor_ndarray_and_empty() -> None:
+    class MockTorchTensor:
+        def __init__(self, data) -> None:
+            self._data = data
+
+        def detach(self) -> "MockTorchTensor":
+            return self
+
+        def cpu(self) -> "MockTorchTensor":
+            return self
+
+        def tolist(self):
+            return self._data
+
+    class MockNdarray:
+        def __init__(self, data) -> None:
+            self._data = data
+
+        def tolist(self):
+            return self._data
+
+    rt = RuntimeTrustChecker(env={})
+    rt.snapshot_before()
+
+    # Normal torch-like tensor passes
+    assert rt.verify_after(outputs={"KA": MockTorchTensor([[0.1, 0.2], [0.3, 0.4]])}).passed is True
+    # NaN torch-like tensor blocked
+    r_nan = rt.verify_after(outputs={"KA": MockTorchTensor([[0.1, float("nan")]])})
+    assert r_nan.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_nan.violations)
+    # Inf torch-like tensor blocked
+    r_inf = rt.verify_after(outputs=MockTorchTensor([1.0, float("inf")]))
+    assert r_inf.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_inf.violations)
+    # 0-d scalar NaN torch-like tensor blocked
+    r_0d = rt.verify_after(outputs=MockTorchTensor(float("nan")))
+    assert r_0d.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_0d.violations)
+    # Empty tensor fails closed (EMPTY_OR_UNPARSEABLE_OUTPUT)
+    r_empty = rt.verify_after(outputs=MockTorchTensor([]))
+    assert r_empty.passed is False and any(
+        v.code == "EMPTY_OR_UNPARSEABLE_OUTPUT" for v in r_empty.violations
+    )
+
+    # Mock ndarray-like protocol
+    assert rt.verify_after(outputs=MockNdarray([1.0, 2.0])).passed is True
+    r_nd_nan = rt.verify_after(outputs=MockNdarray([[0.5, float("-inf")]]))
+    assert r_nd_nan.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_nd_nan.violations)
+
+    # Opaque unparseable object fails closed (never silently treated as clean)
+    r_opaque = rt.verify_after(outputs=object())
+    assert r_opaque.passed is False and any(
+        v.code == "EMPTY_OR_UNPARSEABLE_OUTPUT" for v in r_opaque.violations
+    )
+
+    # Real numpy.ndarray check when numpy is available in the environment
+    if importlib.util.find_spec("numpy") is not None:
+        import numpy as np
+
+        assert rt.verify_after(outputs=np.array([[1.0, 2.0]], dtype=np.float32)).passed is True
+        r_np_nan = rt.verify_after(outputs=np.array([1.0, np.nan], dtype=np.float32))
+        assert r_np_nan.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_np_nan.violations)
+        r_np_0d = rt.verify_after(outputs=np.array(np.inf, dtype=np.float32))
+        assert r_np_0d.passed is False and any(v.code == "NON_FINITE_OUTPUT" for v in r_np_0d.violations)
+        r_np_empty = rt.verify_after(outputs=np.array([], dtype=np.float32))
+        assert r_np_empty.passed is False and any(
+            v.code == "EMPTY_OR_UNPARSEABLE_OUTPUT" for v in r_np_empty.violations
+        )
+
+
+def test_p1_3_runtime_thread_check_whitelists_npu_runtime_and_blocks_candidate() -> None:
+    gate = threading.Event()
+    rt = RuntimeTrustChecker(env={})
+    rt.snapshot_before()
+
+    # Whitelisted NPU runtime thread must NOT trigger false positive
+    t_npu = threading.Thread(
+        name="torch_npu_async_gc",
+        target=lambda: gate.wait(timeout=2.0),
+        daemon=True,
+    )
+    t_npu.start()
+    try:
+        res_ok = rt.verify_after()
+        assert res_ok.passed is True
+        assert res_ok.thread_delta == 0
+
+        # Non-whitelisted candidate worker thread MUST be caught
+        t_bad = threading.Thread(
+            name="candidate_cheat_worker",
+            target=lambda: gate.wait(timeout=2.0),
+            daemon=True,
+        )
+        t_bad.start()
+        try:
+            res_bad = rt.verify_after()
+            assert res_bad.passed is False
+            assert res_bad.thread_delta == 1
+            assert any(v.code == "RUNTIME_THREAD_SPAWN" for v in res_bad.violations)
+        finally:
+            gate.set()
+            t_bad.join(timeout=2.0)
+    finally:
+        gate.set()
+        t_npu.join(timeout=2.0)

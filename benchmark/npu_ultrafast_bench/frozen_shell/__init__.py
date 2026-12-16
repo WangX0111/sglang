@@ -32,6 +32,7 @@ from .guards import (
 from .runtime import (
     DSV41MockModel,
     DecodeStepResult,
+    NPUHardwareRequiredError,
     ResidentDecodeShell,
     ShellConfig,
 )
@@ -69,6 +70,7 @@ __all__ = [
     "WeightLayoutViolationError",
     "DSV41MockModel",
     "DecodeStepResult",
+    "NPUHardwareRequiredError",
     "ResidentDecodeShell",
     "ShellConfig",
     "ABBATimingResult",

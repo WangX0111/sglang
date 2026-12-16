@@ -2,15 +2,28 @@
 # Reserved 2-Node Atlas 800T A3 1P1D (Prefill-Decode Disaggregation) Template
 # Model: DeepSeek-V4.1-Flash (W8A8, 16-Die Prefill + 16-Die Decode)
 # Transfer Engine: --disaggregation-transfer-backend ascend (memfabric_hybrid)
+# Single source of truth parsed directly by launch_1p1d_prefill_decode.sh
+# Aligned with test_npu_deepseek_v4_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py
 # =============================================================================
 
-schema_version: "1p1d-a3-ascend-v0"
+schema_version: "1p1d-a3-ascend-v1"
 model:
   name: "DeepSeek-V4.1-Flash"
   quantization: "modelslim"
   attention_backend: "dsv4"
   kv_cache_dtype: "bfloat16"
   page_size: 128
+  watchdog_timeout: 9000
+  enable_dp_lm_head: true
+  json_model_override_args: '{"use_index_cache":true,"index_topk_freq":2}'
+
+speculative:
+  enabled: true
+  algorithm: "DSPARK"
+  draft_model_quantization: "modelslim"
+  draft_attention_backend: "ascend"
+  num_draft_tokens: 6
+  dspark_block_size: 5
 
 hardware_topology:
   platform: "Ascend Atlas 800T A3"
@@ -33,6 +46,29 @@ disaggregation:
     - "device_rdma"
   indexer_state_registration: "sglang.srt.hardware_backend.npu.disaggregation:register_npu_indexer_state"
 
+common_envs:
+  PYTHONUNBUFFERED: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  STREAMS_PER_DEVICE: "32"
+  INF_NAN_MODE_FORCE_DISABLE: "1"
+  SGLANG_SET_CPU_AFFINITY: "1"
+  HCCL_SOCKET_IFNAME: "lo"
+  GLOO_SOCKET_IFNAME: "lo"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  FORCE_DRAFT_MODEL_NON_QUANT: "1"
+  SGLANG_ENABLE_SPEC_V2: "1"
+  SGLANG_ENABLE_OVERLAP_PLAN_STREAM: "1"
+  USE_NPU_MOE_GATING_TOP_K: "1"
+  SGLANG_RAGGED_VERIFY_MODE: "static"
+  SGLANG_DSPARK_ENABLE_MULTI_STREAM: "0"
+  DEEP_NORMAL_MODE_USE_INT8_QUANT: "1"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "1800"
+  SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "1800"
+  SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER: "1"
+  SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX: "1"
+  SGLANG_OPT_USE_TILELANG_MHC_PRE: "False"
+  SGLANG_OPT_USE_TILELANG_MHC_POST: "False"
+
 prefill_node:
   role: "prefill"
   tp_size: 16
@@ -45,6 +81,15 @@ prefill_node:
   disable_decode_cuda_graph: true
   disable_prefill_cuda_graph: true
   port: 30001
+  envs:
+    SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "128"
+    DEEPEP_HCCL_BUFFSIZE: "2600"
+    DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS: "8192"
+    DEEPEP_NORMAL_LONG_SEQ_ROUND: "1"
+    DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ: "1"
+    SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK: "0"
+    SGLANG_ENABLE_WAR_BARRIER: "1"
+    SGLANG_FORCE_COARSE_WAR_BARRIER: "1"
 
 decode_node:
   role: "decode"
@@ -58,6 +103,15 @@ decode_node:
   enable_torch_compile: false
   static_kernel_compile: false
   port: 30002
+  envs:
+    HCCL_BUFFSIZE: "200"
+    DEEPEP_HCCL_BUFFSIZE: "1200"
+    DEEPEP_NORMAL_LONG_SEQ_ROUND: "8"
+    DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS: "2048"
+    DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ: "1"
+    SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "128"
+    SGLANG_NPU_USE_MULTI_STREAM: "1"
+    SGLANG_NPU_SPLIT_SHARED_EXPERT_OVERLAP: "1"
 
 router:
   binary: "sgl-router"

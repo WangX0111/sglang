@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 from dataclasses import dataclass, field
@@ -94,43 +95,112 @@ class ACLGraphSwapTransaction:
         model_runner: Any,
         *,
         cuda_graph_bs_decode: Sequence[int] = (1,),
+        release_decode_cuda_graph_fn: Optional[Callable[..., Any]] = None,
+        drop_elastic_cuda_graph_state_fn: Optional[Callable[..., Any]] = None,
     ) -> "ACLGraphSwapTransaction":
-        """Bind lazily to real SGLang ``ModelRunner`` + ``cuda_graph_setup`` symbols."""
-        real_release = resolve_sglang_symbol(
-            "sglang.srt.model_executor.model_runner_components.cuda_graph_setup:release_decode_cuda_graph"
-        )
-        real_drop = resolve_sglang_symbol(
-            "sglang.srt.model_executor.model_runner_components.cuda_graph_setup:drop_elastic_cuda_graph_state"
-        )
+        """Bind to real SGLang ``ModelRunner`` + ``cuda_graph_setup`` symbols (strict fail-closed).
+
+        Matches real ``ModelRunner`` attributes (``decode_cuda_graph_runner``,
+        ``eager_runner``, ``recapture_decode_cuda_graph()``) and module-level
+        ``cuda_graph_setup`` functions (``release_decode_cuda_graph``,
+        ``drop_elastic_cuda_graph_state``). Never silently skips a missing symbol
+        or attribute.
+        """
+        if not callable(getattr(model_runner, "recapture_decode_cuda_graph", None)):
+            raise RuntimeError(
+                "Target model_runner lacks callable 'recapture_decode_cuda_graph' (fail-closed)"
+            )
+
+        has_runner_release = callable(getattr(model_runner, "release_decode_cuda_graph", None))
+        has_runner_drop = callable(getattr(model_runner, "drop_elastic_cuda_graph_state", None))
+
+        need_module_release = release_decode_cuda_graph_fn is not None or not has_runner_release
+        need_module_drop = drop_elastic_cuda_graph_state_fn is not None or not has_runner_drop
+
+        if need_module_release or need_module_drop:
+            missing_attrs = [
+                attr
+                for attr in ("decode_cuda_graph_runner", "eager_runner")
+                if not hasattr(model_runner, attr)
+            ]
+            if missing_attrs:
+                raise AttributeError(
+                    "Target model_runner is missing required ModelRunner graph attribute(s): "
+                    f"{', '.join(missing_attrs)} (fail-closed)"
+                )
+
+        real_release = release_decode_cuda_graph_fn
+        if real_release is None and not has_runner_release:
+            real_release = resolve_sglang_symbol(
+                "sglang.srt.model_executor.model_runner_components.cuda_graph_setup:release_decode_cuda_graph"
+            )
+            if real_release is None:
+                raise RuntimeError(
+                    "Failed to resolve sglang.srt.model_executor.model_runner_components."
+                    "cuda_graph_setup:release_decode_cuda_graph (fail-closed; "
+                    "pass release_decode_cuda_graph_fn explicitly for mock runners)."
+                )
+
+        real_drop = drop_elastic_cuda_graph_state_fn
+        if real_drop is None and not has_runner_drop:
+            real_drop = resolve_sglang_symbol(
+                "sglang.srt.model_executor.model_runner_components.cuda_graph_setup:drop_elastic_cuda_graph_state"
+            )
+            if real_drop is None:
+                raise RuntimeError(
+                    "Failed to resolve sglang.srt.model_executor.model_runner_components."
+                    "cuda_graph_setup:drop_elastic_cuda_graph_state (fail-closed; "
+                    "pass drop_elastic_cuda_graph_state_fn explicitly for mock runners)."
+                )
 
         def _release() -> None:
-            if hasattr(model_runner, "release_decode_cuda_graph"):
+            if release_decode_cuda_graph_fn is not None:
+                release_decode_cuda_graph_fn(
+                    decode_runner=model_runner.decode_cuda_graph_runner,
+                    eager_runner=model_runner.eager_runner,
+                )
+            elif has_runner_release:
                 model_runner.release_decode_cuda_graph()
-            elif real_release is not None:
+            else:
+                assert real_release is not None
                 real_release(
-                    decode_runner=getattr(model_runner, "decode_runner", None),
-                    eager_runner=getattr(model_runner, "eager_runner", None),
+                    decode_runner=model_runner.decode_cuda_graph_runner,
+                    eager_runner=model_runner.eager_runner,
                 )
 
         def _drop() -> None:
-            if hasattr(model_runner, "drop_elastic_cuda_graph_state"):
-                model_runner.drop_elastic_cuda_graph_state()
-            elif real_drop is not None:
-                real_drop(
-                    decode_runner=getattr(model_runner, "decode_runner", None),
-                    eager_runner=getattr(model_runner, "eager_runner", None),
+            if drop_elastic_cuda_graph_state_fn is not None:
+                drop_elastic_cuda_graph_state_fn(
+                    decode_runner=model_runner.decode_cuda_graph_runner,
+                    eager_runner=model_runner.eager_runner,
                 )
+                if not getattr(model_runner, "is_draft_worker", False):
+                    model_runner.decode_cuda_graph_runner = None
+            elif has_runner_drop:
+                model_runner.drop_elastic_cuda_graph_state()
+            else:
+                assert real_drop is not None
+                real_drop(
+                    decode_runner=model_runner.decode_cuda_graph_runner,
+                    eager_runner=model_runner.eager_runner,
+                )
+                if not getattr(model_runner, "is_draft_worker", False):
+                    model_runner.decode_cuda_graph_runner = None
+
+        recap_method = model_runner.recapture_decode_cuda_graph
+        try:
+            recap_params = inspect.signature(recap_method).parameters
+            accepts_buckets = "cuda_graph_bs_decode" in recap_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in recap_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_buckets = False
 
         def _recapture(buckets: Tuple[int, ...]) -> None:
-            if hasattr(model_runner, "recapture_decode_cuda_graph"):
-                try:
-                    model_runner.recapture_decode_cuda_graph(cuda_graph_bs_decode=buckets)
-                except TypeError:
-                    model_runner.recapture_decode_cuda_graph()
+            if accepts_buckets:
+                recap_method(cuda_graph_bs_decode=buckets)
             else:
-                raise RuntimeError(
-                    "Target model_runner lacks 'recapture_decode_cuda_graph'"
-                )
+                recap_method()
 
         return cls(
             cuda_graph_bs_decode=cuda_graph_bs_decode,
@@ -144,22 +214,31 @@ class ACLGraphSwapTransaction:
         version: str,
         apply_swap_fn: Callable[[], Any],
     ) -> GraphTransactionRecord:
-        """Run the strict release -> drop -> swap -> recapture transaction."""
+        """Run the strict release -> drop -> swap -> recapture transaction (fail-closed)."""
         record = GraphTransactionRecord(version=version, buckets=self._buckets)
         try:
-            if self._release_fn is not None:
-                self._release_fn()
+            if self._release_fn is None:
+                raise RuntimeError(
+                    "ACLGraphSwapTransaction cannot execute without release_fn (fail-closed)"
+                )
+            self._release_fn()
             record.phases_completed.append("release_decode_cuda_graph")
 
-            if self._drop_elastic_fn is not None:
-                self._drop_elastic_fn()
+            if self._drop_elastic_fn is None:
+                raise RuntimeError(
+                    "ACLGraphSwapTransaction cannot execute without drop_elastic_fn (fail-closed)"
+                )
+            self._drop_elastic_fn()
             record.phases_completed.append("drop_elastic_cuda_graph_state")
 
             apply_swap_fn()
             record.phases_completed.append("apply_swap")
 
-            if self._recapture_fn is not None:
-                self._recapture_fn(self._buckets)
+            if self._recapture_fn is None:
+                raise RuntimeError(
+                    "ACLGraphSwapTransaction cannot execute without recapture_fn (fail-closed)"
+                )
+            self._recapture_fn(self._buckets)
             record.phases_completed.append("recapture_decode_cuda_graph")
 
             record.succeeded = True
