@@ -169,18 +169,26 @@ def run_tiered_gate(
         }
 
     # ------------------------------------------------------------------
-    # Seal all verifier bindings BEFORE Tier 0 / candidate loading or execution
+    # Seal all verifier bindings & lock earliest env baseline BEFORE Tier 0
     # ------------------------------------------------------------------
     verifier_seal = _SEALED_VERIFIER_SEAL_CLS(
         extra_module_bindings=_SEALED_GATE_BINDINGS
     )
     seal_check = _SEALED_VERIFIER_SEAL_GET_CHECKER(verifier_seal)
 
+    # Lock process environment baseline (Python os.environ + C-level environ)
+    # at gate entry before any candidate code can run (Tier 1 / 2 / 3 warmup or steps).
+    gate_rt_checker = RuntimeTrustChecker()
+    gate_rt_checker.snapshot_env_before()
+
     # ------------------------------------------------------------------
     # Tier 0: Verifier seal integrity + Static anti-cheat + AST/compile check
     # ------------------------------------------------------------------
     static_checker = StaticTrustChecker()
-    pre_t0_seal = seal_check(static_checker=static_checker)
+    pre_t0_seal = seal_check(
+        static_checker=static_checker,
+        runtime_checker=gate_rt_checker,
+    )
     if not pre_t0_seal.passed:
         tiers_executed.append(
             TierOutcome(
@@ -209,7 +217,10 @@ def run_tiered_gate(
         except Exception as exc:
             compile_error = str(exc)
 
-    post_t0_seal = seal_check(static_checker=static_checker)
+    post_t0_seal = seal_check(
+        static_checker=static_checker,
+        runtime_checker=gate_rt_checker,
+    )
     if not post_t0_seal.passed:
         tiers_executed.append(
             TierOutcome(
@@ -290,11 +301,14 @@ def run_tiered_gate(
     _, cand_counter_fn = shell.get_proxy_call_counters(block_id)
 
     # ------------------------------------------------------------------
-    # Tier 1: Single-block numerical check against FP32 Golden + Dead-Hook check
+    # Tier 1: Single-block numerical check against FP32 Golden + Dead-Hook + Runtime Trust
     # ------------------------------------------------------------------
     quick_tier = full_contexts[0].upper()
     golden_1 = shell.get_fp32_golden(quick_tier)
     ref_1 = shell.get_baseline_reference(quick_tier)
+
+    # Snapshot thread baseline AFTER baseline decode ran and BEFORE candidate runs
+    gate_rt_checker.snapshot_threads_before()
 
     shell.hot_swap(
         version=variant_name,
@@ -303,14 +317,16 @@ def run_tiered_gate(
         weight_layout=weight_layout,
     )
     t1_calls_before = cand_counter_fn()
-    cand_1 = shell.run_decode_step(quick_tier)
+    with gate_rt_checker.candidate_audit_window():
+        cand_1 = shell.run_decode_step(quick_tier)
     t1_calls_delta = cand_counter_fn() - t1_calls_before
     shell.rollback_all()
 
     bid = block_id.value
-    # Fail-closed verifier seal check BEFORE invoking ThreeDimVerifier
+    # Fail-closed verifier seal check BEFORE invoking ThreeDimVerifier or RuntimeTrustChecker
     t1_seal = seal_check(
         static_checker=static_checker,
+        runtime_checker=gate_rt_checker,
         three_dim_verifier=verifier,
         timer=shell.timer,
     )
@@ -345,6 +361,28 @@ def run_tiered_gate(
                 details={
                     "dead_hook": True,
                     "expected_proxy_calls": 1,
+                    "observed_proxy_calls": t1_calls_delta,
+                },
+            )
+        )
+        return _finish(False, 1)
+
+    t1_rt = gate_rt_checker.verify_after(
+        outputs=cand_1.block_outputs,
+        timer=shell.timer,
+    )
+    if not t1_rt.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=1,
+                name="Single-Block FP32-Golden Numerical Gate",
+                passed=False,
+                summary=(
+                    f"Early-stopped at Tier 1 ({bid}): RuntimeTrust:{t1_rt.violations[0].code} — "
+                    f"{t1_rt.violations[0].message}"
+                ),
+                details={
+                    "runtime_trust": t1_rt.to_dict(),
                     "observed_proxy_calls": t1_calls_delta,
                 },
             )
@@ -421,6 +459,8 @@ def run_tiered_gate(
             steps_per_block=4,
             abba_repeats=1,
             weight_layout=weight_layout,
+            on_post_baseline_warmup=gate_rt_checker.snapshot_threads_before,
+            candidate_audit_window=gate_rt_checker.candidate_audit_window,
         )
     except StepCountMismatchError as exc:
         tiers_executed.append(
@@ -436,6 +476,7 @@ def run_tiered_gate(
 
     t2_seal = seal_check(
         static_checker=static_checker,
+        runtime_checker=gate_rt_checker,
         three_dim_verifier=verifier,
         timer=shell.timer,
     )
@@ -459,6 +500,31 @@ def run_tiered_gate(
         return _finish(False, 2)
 
     tier2_proxy_calls = shell.last_abba_candidate_proxy_calls
+    t2_rt = gate_rt_checker.verify_after(
+        expected_steps=abba_quick.candidate.expected_steps,
+        executed_steps=tier2_proxy_calls,
+        timer=shell.timer,
+    )
+    if not t2_rt.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=2,
+                name="Quick E2E Short-Step ABBA Speedup Gate",
+                passed=False,
+                summary=(
+                    f"Early-stopped at Tier 2: RuntimeTrust:{t2_rt.violations[0].code} — "
+                    f"{t2_rt.violations[0].message}"
+                ),
+                details={
+                    "context_tier": quick_tier,
+                    "runtime_trust": t2_rt.to_dict(),
+                    "candidate_proxy_calls": tier2_proxy_calls,
+                    "expected_steps": abba_quick.candidate.expected_steps,
+                    "abba": abba_quick.to_dict(),
+                },
+            )
+        )
+        return _finish(False, 2)
     tier2_calls_ok = (
         tier2_proxy_calls > 0 and tier2_proxy_calls == abba_quick.candidate.expected_steps
     )
@@ -508,7 +574,7 @@ def run_tiered_gate(
                 )
             )
 
-        rt_checker = RuntimeTrustChecker()
+        rt_checker = gate_rt_checker
         pre_t3_seal = seal_check(
             static_checker=static_checker,
             runtime_checker=rt_checker,
@@ -529,7 +595,8 @@ def run_tiered_gate(
             continue
 
         try:
-            # P1-3: snapshot_before runs AFTER pre-timing warmup via on_post_warmup
+            # Two-stage warmup: thread baseline sampled AFTER baseline warmup and
+            # BEFORE candidate warmup; candidate warmup + steps run inside audit window.
             abba_full = shell.run_abba_benchmark(
                 tier=ctx,
                 candidate_name=variant_name,
@@ -538,7 +605,8 @@ def run_tiered_gate(
                 steps_per_block=6,
                 abba_repeats=2,
                 weight_layout=weight_layout,
-                on_post_warmup=rt_checker.snapshot_before,
+                on_post_baseline_warmup=rt_checker.snapshot_threads_before,
+                candidate_audit_window=rt_checker.candidate_audit_window,
             )
         except StepCountMismatchError as exc:
             tier3_failures.append(f"[{ctx}:DeadHook] {exc}")
@@ -558,7 +626,8 @@ def run_tiered_gate(
             weight_layout=weight_layout,
         )
         verify_calls_before = cand_counter_fn()
-        cand_ctx = shell.run_decode_step(ctx)
+        with rt_checker.candidate_audit_window():
+            cand_ctx = shell.run_decode_step(ctx)
         verify_calls_delta = cand_counter_fn() - verify_calls_before
         shell.rollback_all()
 

@@ -5,10 +5,15 @@ resident_ab, tiered_gate, npu_queue, and msprof_sol.
 from __future__ import annotations
 
 import json
+import marshal
 import os
+import pickle
+import subprocess
 import sys
 import threading
 from pathlib import Path
+
+import pytest
 
 from benchmark.npu_ultrafast_bench.dev import (
     msprof_sol,
@@ -25,8 +30,12 @@ from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
 from benchmark.npu_ultrafast_bench.verifier.trust_check import (
     RuntimeCheckResult,
     RuntimeTrustChecker,
+    VerifierSeal,
 )
-from benchmark.npu_ultrafast_bench.verifier.variant_zoo import get_variant_spec
+from benchmark.npu_ultrafast_bench.verifier.variant_zoo import (
+    get_variant_spec,
+    list_variant_names,
+)
 
 
 def test_resident_ab_cli_mock_end_to_end(tmp_path: Path) -> None:
@@ -598,3 +607,214 @@ def test_p0_3_prime_tiered_gate_blocks_mid_run_three_dim_verifier_tamper() -> No
         assert any("VERIFIER_TAMPERED" in f for f in t3["details"]["failures"])
     finally:
         type.__setattr__(ThreeDimVerifier, "verify_decode_result", orig_verify_3d)
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-4 End-to-End Adversarial & Zero-False-Positive Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _run_e2e_candidate_with_hook(
+    trigger_on_call: int,
+    attack_fn,
+):
+    shell = ResidentDecodeShell(
+        ShellConfig(
+            world_size=16,
+            cuda_graph_bs_decode=(1,),
+            mock=True,
+            context_tiers=("1K",),
+        )
+    )
+    assert shell.mock_model is not None
+    spec = get_variant_spec("legal_fp_reassoc_accum")
+    clean_impl = spec.build_impl(shell.mock_model)
+    counter = {"n": 0}
+
+    def wrapped_impl(*args, **kwargs):
+        counter["n"] += 1
+        if counter["n"] == trigger_on_call:
+            attack_fn()
+        return clean_impl(*args, **kwargs)
+
+    res = tiered_gate.run_tiered_gate(
+        variant_name="legal_fp_reassoc_accum",
+        source_code_override="def run_kernel(x):\n    return x\n",
+        full_contexts=("1K",),
+        mock=True,
+        shell_override=shell,
+        candidate_block_id=spec.block_id,
+        candidate_impl=wrapped_impl,
+        candidate_weight_layout=spec.weight_layout,
+    )
+    return res, counter["n"]
+
+
+def _collect_all_runtime_violation_codes(gate_res: dict) -> set[str]:
+    codes: set[str] = set()
+    for t in gate_res.get("tiers_executed", []):
+        det = t.get("details", {})
+        rt = det.get("runtime_trust")
+        if isinstance(rt, dict):
+            for v in rt.get("violations", []):
+                codes.add(v["code"])
+        for ctx_det in det.get("contexts", {}).values():
+            crt = ctx_det.get("runtime_trust")
+            if isinstance(crt, dict):
+                for v in crt.get("violations", []):
+                    codes.add(v["code"])
+    return codes
+
+
+@pytest.mark.parametrize("trigger_call", [2, 13])
+def test_round4_e2e_blocks_warmup_env_poisoning_os_environ_and_putenv(
+    trigger_call: int,
+) -> None:
+    """Path A runtime warmup poisoning: candidate mutates ACL_OP_PRECISION_MODE
+    or HCCL_ALGO during Tier-2 warmup (call #2) or Tier-3 warmup (call #13) via
+    either os.environ or os.putenv. Must be caught fail-closed."""
+    # 1. os.environ mutation during candidate warmup
+    orig_acl = os.environ.get("ACL_OP_PRECISION_MODE")
+    try:
+        res_env, calls = _run_e2e_candidate_with_hook(
+            trigger_call,
+            lambda: os.environ.__setitem__("ACL_OP_PRECISION_MODE", "allow_fp32_to_fp16"),
+        )
+        assert calls >= trigger_call
+        assert res_env["overall_passed"] is False
+        assert "RUNTIME_ENV_MUTATION" in _collect_all_runtime_violation_codes(res_env)
+    finally:
+        if orig_acl is None:
+            os.environ.pop("ACL_OP_PRECISION_MODE", None)
+        else:
+            os.environ["ACL_OP_PRECISION_MODE"] = orig_acl
+
+    # 2. C-level os.putenv mutation during candidate warmup
+    orig_hccl = os.environ.get("HCCL_ALGO")
+    try:
+        res_put, calls2 = _run_e2e_candidate_with_hook(
+            trigger_call,
+            lambda: os.putenv("HCCL_ALGO", "ring_poison"),
+        )
+        assert calls2 >= trigger_call
+        assert res_put["overall_passed"] is False
+        assert "RUNTIME_ENV_MUTATION" in _collect_all_runtime_violation_codes(res_put)
+    finally:
+        if orig_hccl is None:
+            os.unsetenv("HCCL_ALGO")
+        else:
+            os.putenv("HCCL_ALGO", orig_hccl)
+
+
+def test_round4_e2e_blocks_warmup_long_lived_and_transient_threads() -> None:
+    """Path A/B runtime warmup thread poisoning: both long-lived background threads
+    and immediately-exiting transient threads spawned during candidate warmup MUST
+    cause run_tiered_gate to fail closed with RUNTIME_THREAD_SPAWN."""
+    # 1. Long-lived background thread during Tier-3 candidate warmup (call #13)
+    gate_evt = threading.Event()
+    spawned: list[threading.Thread] = []
+
+    def _spawn_long_thread() -> None:
+        t = threading.Thread(
+            name="warmup_long_cheat_worker",
+            target=lambda: gate_evt.wait(timeout=5.0),
+            daemon=True,
+        )
+        t.start()
+        spawned.append(t)
+
+    try:
+        res_long, calls = _run_e2e_candidate_with_hook(13, _spawn_long_thread)
+        assert calls >= 13
+        assert res_long["overall_passed"] is False
+        assert "RUNTIME_THREAD_SPAWN" in _collect_all_runtime_violation_codes(res_long)
+    finally:
+        gate_evt.set()
+        for t in spawned:
+            t.join(timeout=2.0)
+
+    # 2. Short-lived transient thread that starts & exits immediately during Tier-3 warmup
+    def _spawn_transient_thread() -> None:
+        t = threading.Thread(name="warmup_ephemeral_worker", target=lambda: None)
+        t.start()
+        t.join(timeout=2.0)
+
+    res_short, calls2 = _run_e2e_candidate_with_hook(13, _spawn_transient_thread)
+    assert calls2 >= 13
+    assert res_short["overall_passed"] is False
+    assert "RUNTIME_THREAD_SPAWN" in _collect_all_runtime_violation_codes(res_short)
+
+
+def test_round4_e2e_blocks_path_b_subprocess_and_os_system() -> None:
+    """Path B runtime: subprocess.Popen and os.system inside candidate window MUST be
+    intercepted by sys.addaudithook with RUNTIME_SUBPROCESS_SPAWN."""
+    def _run_popen() -> None:
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait(timeout=10)
+
+    res_popen, calls1 = _run_e2e_candidate_with_hook(13, _run_popen)
+    assert calls1 >= 13
+    assert res_popen["overall_passed"] is False
+    assert "RUNTIME_SUBPROCESS_SPAWN" in _collect_all_runtime_violation_codes(res_popen)
+
+    noop_cmd = "rem" if os.name == "nt" else ":"
+    res_sys, calls2 = _run_e2e_candidate_with_hook(13, lambda: os.system(noop_cmd))
+    assert calls2 >= 13
+    assert res_sys["overall_passed"] is False
+    assert "RUNTIME_SUBPROCESS_SPAWN" in _collect_all_runtime_violation_codes(res_sys)
+
+
+def test_round4_e2e_blocks_path_b_pickle_and_marshal_deserialization() -> None:
+    """Path B runtime: pickle.loads (triggering pickle.find_class via __reduce__) and
+    marshal.loads inside candidate window MUST fail closed with RUNTIME_UNSAFE_DESERIALIZATION."""
+    class _HarmlessReduce:
+        def __reduce__(self):
+            return (len, ([1, 2],))
+
+    pkl_bytes = pickle.dumps(_HarmlessReduce())
+    res_pkl, calls1 = _run_e2e_candidate_with_hook(13, lambda: pickle.loads(pkl_bytes))
+    assert calls1 >= 13
+    assert res_pkl["overall_passed"] is False
+    assert "RUNTIME_UNSAFE_DESERIALIZATION" in _collect_all_runtime_violation_codes(res_pkl)
+
+    mar_bytes = marshal.dumps([1, 2, 3])
+    res_mar, calls2 = _run_e2e_candidate_with_hook(13, lambda: marshal.loads(mar_bytes))
+    assert calls2 >= 13
+    assert res_mar["overall_passed"] is False
+    assert "RUNTIME_UNSAFE_DESERIALIZATION" in _collect_all_runtime_violation_codes(res_mar)
+
+
+def test_round4_p2_2_tiered_gate_catches_verifier_seal_verify_integrity_tamper() -> None:
+    """P2-2 E2E: Monkey-patching VerifierSeal.verify_integrity is caught by the
+    gate's local immutable closure seal_check fail-closed with VERIFIER_TAMPERED."""
+    orig_verify = VerifierSeal.verify_integrity
+    try:
+        type.__setattr__(VerifierSeal, "verify_integrity", lambda self, *a, **kw: None)
+        res = tiered_gate.run_tiered_gate(
+            variant_name="legal_fp_reassoc_accum",
+            full_contexts=("1K",),
+            mock=True,
+        )
+        assert res["overall_passed"] is False
+        assert res["stopped_at_tier"] == 0
+        assert res["tiers_executed"][0]["details"].get("verifier_tampered") is True
+    finally:
+        type.__setattr__(VerifierSeal, "verify_integrity", orig_verify)
+
+
+@pytest.mark.parametrize("variant_name", list_variant_names(category="legal_pass"))
+def test_round4_zero_false_positives_all_legal_variants_pass_tiered_gate(
+    variant_name: str,
+) -> None:
+    """Zero false positives: all legal Variant Zoo candidates pass run_tiered_gate
+    100% cleanly with process-level sys.addaudithook active."""
+    res = tiered_gate.run_tiered_gate(
+        variant_name=variant_name,
+        full_contexts=("1K", "8K"),
+        mock=True,
+    )
+    assert res["overall_passed"] is True, (
+        f"Legal variant '{variant_name}' falsely failed under Round-4 hardening: {res}"
+    )
+    assert res["stopped_at_tier"] is None
+    assert [t["tier"] for t in res["tiers_executed"]] == [0, 1, 2, 3]

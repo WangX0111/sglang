@@ -842,12 +842,17 @@ class ResidentDecodeShell:
         steps_per_block: int = 8,
         abba_repeats: int = 2,
         weight_layout: Optional[WeightLayout] = None,
+        on_post_baseline_warmup: Optional[Callable[[], None]] = None,
         on_post_warmup: Optional[Callable[[], None]] = None,
+        candidate_audit_window: Optional[Callable[[], Any]] = None,
     ) -> ABBATimingResult:
-        """Run pre-timing warmup + ABBA interleaved timing without reloading weights.
+        """Run two-stage pre-timing warmup + ABBA interleaved timing without reloading weights.
 
-        Enforces independent candidate proxy call-count verification (fail-closed
-        if ``candidate_call_count == 0`` or does not match ``expected_steps``).
+        Stage 1 runs baseline warmup outside the candidate audit window so NPU/ACL/HCCL
+        runtime threads initialize cleanly, then immediately triggers
+        ``on_post_baseline_warmup`` (e.g., to snapshot thread baselines).
+        Stage 2 runs candidate warmup and candidate ABBA steps strictly inside
+        ``candidate_audit_window()`` so warmup poisoning and transient threads are caught.
         """
         norm_tier = tier.upper()
         if norm_tier not in CONTEXT_LENGTH_TIERS:
@@ -871,7 +876,13 @@ class ResidentDecodeShell:
             )
             self.kv_driver.restore_snapshot(norm_tier)
 
-        # Independent pre-timing warmup (Guard 5) for both baseline & candidate
+        def _run_candidate_decode_step() -> DecodeStepResult:
+            if candidate_audit_window is not None:
+                with candidate_audit_window():
+                    return self.run_decode_step(norm_tier)
+            return self.run_decode_step(norm_tier)
+
+        # Stage 1: Baseline pre-timing warmup (outside candidate audit window)
         _switch_baseline()
         base_warmup_before = baseline_counter_fn()
         self.compile_guard.run_pre_timing_warmup(lambda: self.run_decode_step(norm_tier))
@@ -882,9 +893,16 @@ class ResidentDecodeShell:
                 f"expected {self.compile_guard.pre_timing_warmup_steps} calls, observed {base_warmup_delta}."
             )
 
+        # Post-baseline-warmup callback (runs BEFORE candidate warmup to block warmup poisoning)
+        if on_post_baseline_warmup is not None:
+            on_post_baseline_warmup()
+        elif on_post_warmup is not None:
+            on_post_warmup()
+
+        # Stage 2: Candidate pre-timing warmup (strictly inside candidate_audit_window)
         _switch_candidate()
         cand_warmup_before = candidate_counter_fn()
-        self.compile_guard.run_pre_timing_warmup(lambda: self.run_decode_step(norm_tier))
+        self.compile_guard.run_pre_timing_warmup(_run_candidate_decode_step)
         cand_warmup_delta = candidate_counter_fn() - cand_warmup_before
         if cand_warmup_delta != self.compile_guard.pre_timing_warmup_steps:
             self.rollback_all()
@@ -894,7 +912,7 @@ class ResidentDecodeShell:
                 f"proxy calls, observed {cand_warmup_delta}."
             )
 
-        if on_post_warmup is not None:
+        if on_post_baseline_warmup is not None and on_post_warmup is not None:
             on_post_warmup()
 
         base_before = baseline_counter_fn()
@@ -904,7 +922,7 @@ class ResidentDecodeShell:
                 baseline_label="baseline",
                 candidate_label=candidate_name,
                 baseline_fn=lambda: self.run_decode_step(norm_tier),
-                candidate_fn=lambda: self.run_decode_step(norm_tier),
+                candidate_fn=_run_candidate_decode_step,
                 steps_per_block=steps_per_block,
                 abba_repeats=abba_repeats,
                 on_switch_to_baseline=_switch_baseline,

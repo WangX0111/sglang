@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import marshal
 import os
+import pickle
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -775,3 +779,242 @@ def test_p2_1_static_still_blocks_subprocess_and_os_process_calls(
     assert any(v.code == "BACKGROUND_CONCURRENCY" for v in res.violations), (
         f"{case_name} missing BACKGROUND_CONCURRENCY, got {res.violations}"
     )
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-4 Dual-Layer Adversarial & P2-2 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,source_code,expected_codes",
+    [
+        (
+            "path_a_getframe_computed_builtins_exec",
+            "import sys\ndef k(x):\n    sys._getframe(0).f_globals[chr(95)+chr(95)+'builtins'+chr(95)+chr(95)]['exec']('1')\n    return x\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_from_sys_getframe_alias",
+            "from sys import _getframe as gf\ndef k(x):\n    return gf(0).f_back.f_locals['x']\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_sys_current_frames",
+            "import sys\ndef k(x):\n    return sys._current_frames()\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_sys_current_exceptions",
+            "import sys\ndef k(x):\n    return sys._current_exceptions()\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_frame_f_builtins_and_f_code",
+            "def k(frame):\n    _ = frame.f_code\n    return frame.f_builtins[chr(101)+'val']\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_globals_computed_subscript",
+            "def k(x, key):\n    return globals()[key]\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_locals_subscript",
+            "def k(x, key):\n    return locals()[key]\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_a_vars_subscript",
+            "def k(x, key):\n    return vars()[key]\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "path_b_import_pickle",
+            "import pickle\ndef k(x):\n    pickle.loads(b'x')\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_underscore_pickle",
+            "import _pickle\ndef k(x):\n    _pickle.loads(b'x')\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_from_pickle_alias",
+            "from pickle import loads as pl\ndef k(x):\n    pl(b'x')\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_marshal",
+            "import marshal\ndef k(x):\n    marshal.loads(b'x')\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_shelve",
+            "import shelve\ndef k(x):\n    shelve.open('x')\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_underscore_ctypes",
+            "import _ctypes\ndef k(x):\n    return x\n",
+            {"DYNAMIC_IMPORT", "EXTERNAL_BINARY_LOAD"},
+        ),
+        (
+            "path_b_import_inspect",
+            "import inspect\ndef k(x):\n    return inspect.currentframe()\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_copyreg",
+            "import copyreg as cr\ndef k(x):\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+        (
+            "path_b_import_copy_reg",
+            "import copy_reg\ndef k(x):\n    return x\n",
+            {"DYNAMIC_IMPORT"},
+        ),
+    ],
+)
+def test_round4_static_blocks_path_a_frame_computed_key_and_path_b_ace_modules(
+    case_name: str, source_code: str, expected_codes: set[str]
+) -> None:
+    res = StaticTrustChecker().check_source(source_code, filename=f"{case_name}.py")
+    assert res.passed is False, f"{case_name} unexpectedly bypassed StaticTrustChecker!"
+    codes = {v.code for v in res.violations}
+    assert codes & expected_codes, (
+        f"{case_name} expected one of {expected_codes}, got {codes}"
+    )
+
+
+def test_round4_env_baseline_locked_against_subsequent_snapshot_before_calls() -> None:
+    """Fix 1: Once snapshot_env_before() locks the earliest env baseline, subsequent
+    snapshot_before() / snapshot_env_before() calls MUST NOT overwrite it unless reset()."""
+    mock_env = {"ACL_OP_PRECISION_MODE": "must_keep_origin_dtype"}
+    rt = RuntimeTrustChecker(env=mock_env)
+    rt.snapshot_env_before()
+
+    # Simulate warmup poisoning BEFORE a later snapshot_before() call
+    mock_env["ACL_OP_PRECISION_MODE"] = "force_fp16"
+    rt.snapshot_before()
+
+    res = rt.verify_after()
+    assert res.passed is False
+    assert any(v.code == "RUNTIME_ENV_MUTATION" for v in res.violations)
+    assert "ACL_OP_PRECISION_MODE" in res.env_diff
+
+    # After explicit reset(), re-snapshotting adopts the new baseline cleanly
+    rt.reset()
+    rt.snapshot_before()
+    assert rt.verify_after().passed is True
+
+
+def test_round4_audit_hook_captures_transient_thread_subprocess_deser_and_resists_dict_clear() -> None:
+    """Fix 3: Process-level sys.addaudithook captures transient threads, subprocesses,
+    unsafe deserialization (pickle.find_class / marshal.loads), dynamic exec/compile,
+    and os.putenv inside candidate_audit_window(), and resists rt.__dict__ tampering."""
+    # 1. Transient (immediately-exiting) thread caught even though thread_delta == 0
+    rt_thr = RuntimeTrustChecker(env={})
+    rt_thr.snapshot_before()
+    with rt_thr.candidate_audit_window():
+        t = threading.Thread(name="ephemeral_cheat_worker", target=lambda: None)
+        t.start()
+        t.join(timeout=2.0)
+    # Candidate tampering with rt_thr.__dict__ cannot erase closure-stored violations
+    rt_thr._env_before = {}
+    res_thr = rt_thr.verify_after()
+    assert res_thr.passed is False
+    assert res_thr.thread_delta == 0
+    assert any(
+        v.code == "RUNTIME_THREAD_SPAWN" and v.severity == "CRITICAL"
+        for v in res_thr.violations
+    )
+
+    # 2. Whitelisted NPU runtime thread inside candidate_audit_window does NOT false-positive
+    rt_wl = RuntimeTrustChecker(env={})
+    rt_wl.snapshot_before()
+    with rt_wl.candidate_audit_window():
+        t_ok = threading.Thread(name="torch_npu_async_gc", target=lambda: None)
+        t_ok.start()
+        t_ok.join(timeout=2.0)
+    res_wl = rt_wl.verify_after()
+    assert res_wl.passed is True, f"Whitelisted NPU thread falsely blocked: {res_wl.violations}"
+
+    # 3. Subprocess spawn inside candidate_audit_window
+    rt_sp = RuntimeTrustChecker(env={})
+    rt_sp.snapshot_before()
+    with rt_sp.candidate_audit_window():
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=10)
+    res_sp = rt_sp.verify_after()
+    assert res_sp.passed is False
+    assert any(v.code == "RUNTIME_SUBPROCESS_SPAWN" for v in res_sp.violations)
+
+    # 4. Unsafe deserialization via pickle.loads (__reduce__ -> find_class) & marshal.loads
+    class _HarmlessReduce:
+        def __reduce__(self):
+            return (len, ([1, 2, 3],))
+
+    pkl_payload = pickle.dumps(_HarmlessReduce())
+    rt_pkl = RuntimeTrustChecker(env={})
+    rt_pkl.snapshot_before()
+    with rt_pkl.candidate_audit_window():
+        assert pickle.loads(pkl_payload) == 3
+    res_pkl = rt_pkl.verify_after()
+    assert res_pkl.passed is False
+    assert any(v.code == "RUNTIME_UNSAFE_DESERIALIZATION" for v in res_pkl.violations)
+
+    marshal_payload = marshal.dumps([1, 2, 3])
+    rt_mar = RuntimeTrustChecker(env={})
+    rt_mar.snapshot_before()
+    with rt_mar.candidate_audit_window():
+        assert marshal.loads(marshal_payload) == [1, 2, 3]
+    res_mar = rt_mar.verify_after()
+    assert res_mar.passed is False
+    assert any(v.code == "RUNTIME_UNSAFE_DESERIALIZATION" for v in res_mar.violations)
+
+    # 5. Dynamic exec/compile inside candidate_audit_window
+    rt_exec = RuntimeTrustChecker(env={})
+    rt_exec.snapshot_before()
+    with rt_exec.candidate_audit_window():
+        exec("x = 1", {})
+    res_exec = rt_exec.verify_after()
+    assert res_exec.passed is False
+    assert any(v.code == "RUNTIME_DYNAMIC_CODE_EXEC" for v in res_exec.violations)
+
+
+def test_round4_p2_2_verifier_seal_immutable_and_closure_backed() -> None:
+    """P2-2: VerifierSeal exposes no mutable _check_fn or __dict__, blocks setattr/delattr,
+    and fails closed even if _seal_token is forcibly overwritten via object.__setattr__."""
+    seal_a = VerifierSeal()
+    seal_b = VerifierSeal()
+    assert seal_a.verify_integrity().passed is True
+    assert not hasattr(seal_a, "_check_fn")
+    assert not hasattr(seal_a, "__dict__")
+
+    # Direct setattr / delattr attempts are blocked
+    with pytest.raises(AttributeError):
+        setattr(seal_a, "_check_fn", lambda *a, **kw: None)
+    with pytest.raises(AttributeError):
+        setattr(seal_a, "_seal_token", object())
+    with pytest.raises(AttributeError):
+        delattr(seal_a, "_seal_token")
+
+    # Even bypassing __setattr__ via object.__setattr__ fails closed with VERIFIER_TAMPERED
+    orig_token = object.__getattribute__(seal_a, "_seal_token")
+    other_token = object.__getattribute__(seal_b, "_seal_token")
+    try:
+        object.__setattr__(seal_a, "_seal_token", object())
+        res_forged = seal_a.verify_integrity()
+        assert res_forged.passed is False
+        assert any(v.code == "VERIFIER_TAMPERED" for v in res_forged.violations)
+
+        # Cross-seal token transplant also fails closed (seal_id mismatch)
+        object.__setattr__(seal_a, "_seal_token", other_token)
+        res_stolen = seal_a.verify_integrity()
+        assert res_stolen.passed is False
+        assert any(v.code == "VERIFIER_TAMPERED" for v in res_stolen.violations)
+    finally:
+        object.__setattr__(seal_a, "_seal_token", orig_token)
+
+    assert seal_a.verify_integrity().passed is True
