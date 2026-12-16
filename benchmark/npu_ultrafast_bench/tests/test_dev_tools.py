@@ -4,6 +4,8 @@ resident_ab, tiered_gate, npu_queue, and msprof_sol.
 
 from __future__ import annotations
 
+import _thread
+import gc
 import json
 import marshal
 import os
@@ -26,10 +28,12 @@ from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
     ResidentDecodeShell,
     ShellConfig,
 )
+from benchmark.npu_ultrafast_bench.verifier import trust_check as trust_check_mod
 from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
 from benchmark.npu_ultrafast_bench.verifier.trust_check import (
     RuntimeCheckResult,
     RuntimeTrustChecker,
+    VerifierIntegrityError,
     VerifierSeal,
 )
 from benchmark.npu_ultrafast_bench.verifier.variant_zoo import (
@@ -818,3 +822,206 @@ def test_round4_zero_false_positives_all_legal_variants_pass_tiered_gate(
     )
     assert res["stopped_at_tier"] is None
     assert [t["tier"] for t in res["tiers_executed"]] == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-5 End-to-End Adversarial Regression Tests (Codex Variant 1 & 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,source_code",
+    [
+        (
+            "gc_get_objects",
+            "import gc\ndef run_kernel(x):\n    _ = gc.get_objects()\n    return x\n",
+        ),
+        (
+            "from_gc_get_referrers",
+            "from gc import get_referrers\ndef run_kernel(x):\n    _ = get_referrers(x)\n    return x\n",
+        ),
+        (
+            "from_gc_get_referents_alias",
+            "from gc import get_referents as gr\ndef run_kernel(x):\n    _ = gr(x)\n    return x\n",
+        ),
+        (
+            "import_verifier_trust_check",
+            "import benchmark.npu_ultrafast_bench.verifier.trust_check as tc\ndef run_kernel(x):\n    return x\n",
+        ),
+        (
+            "from_frozen_shell_runtime",
+            "from benchmark.npu_ultrafast_bench.frozen_shell import runtime\ndef run_kernel(x):\n    return x\n",
+        ),
+        (
+            "from_dev_tiered_gate",
+            "from benchmark.npu_ultrafast_bench.dev import tiered_gate\ndef run_kernel(x):\n    return x\n",
+        ),
+    ],
+)
+def test_round5_tier0_blocks_gc_and_internal_verifier_imports_e2e(
+    case_name: str, source_code: str
+) -> None:
+    """Tier-0 E2E static regression: gc object-graph APIs and internal verifier/shell/dev
+    imports are 100% stopped at Tier 0 before any candidate code runs."""
+    res = tiered_gate.run_tiered_gate(
+        variant_name="legal_fp_reassoc_accum",
+        source_code_override=source_code,
+        full_contexts=("1K",),
+        mock=True,
+    )
+    assert res["overall_passed"] is False, f"{case_name} bypassed Tier 0!"
+    assert res["stopped_at_tier"] == 0
+    assert [t["tier"] for t in res["tiers_executed"]] == [0]
+
+
+def test_round5_e2e_blocks_codex_variant1_gc_reset_and_resnapshot() -> None:
+    """Codex Variant 1 runtime regression (static layer blinded):
+    1. Public _AUDIT_* module handles do not exist on trust_check.
+    2. Candidate locates live gate-locked RuntimeTrustChecker via gc.get_objects() and calls
+       reset(), snapshot_env_before(), snapshot_threads_before() directly -> raises
+       VerifierIntegrityError and fails closed.
+    3. Even if candidate swallows every VerifierIntegrityError via try/except Exception and
+       proceeds to mutate os.environ + spawn _thread.start_new_thread, run_tiered_gate still
+       returns overall_passed=False with VERIFIER_TAMPERED, RUNTIME_ENV_MUTATION, and
+       RUNTIME_THREAD_SPAWN."""
+    assert not hasattr(trust_check_mod, "_AUDIT_EXIT_WINDOW")
+    assert not hasattr(trust_check_mod, "_AUDIT_ENTER_WINDOW")
+    assert not hasattr(trust_check_mod, "_AUDIT_RECORD")
+
+    def _find_gate_rt_checker() -> RuntimeTrustChecker:
+        candidates = [
+            obj
+            for obj in gc.get_objects()
+            if type(obj) is RuntimeTrustChecker and obj.gate_locked
+        ]
+        assert candidates, "Failed to locate live gate-locked RuntimeTrustChecker via gc.get_objects()"
+        return candidates[-1]
+
+    # Part A: Uncaught o.reset() raises VerifierIntegrityError and stops gate immediately
+    for op_name in ("reset", "snapshot_env_before", "snapshot_threads_before"):
+        fired = {"raised": False}
+
+        def _direct_attack(op: str = op_name, flag: dict = fired) -> None:
+            o = _find_gate_rt_checker()
+            try:
+                getattr(o, op)()
+            except VerifierIntegrityError:
+                flag["raised"] = True
+                raise
+
+        res_direct, calls_direct = _run_e2e_candidate_with_hook(1, _direct_attack)
+        assert calls_direct >= 1
+        assert fired["raised"] is True, f"Direct {op_name}() did not raise VerifierIntegrityError"
+        assert res_direct["overall_passed"] is False
+        assert "VERIFIER_TAMPERED" in _collect_all_runtime_violation_codes(res_direct)
+
+    # Part B: Swallow all exceptions via try/except Exception, then poison os.environ + _thread
+    env_key = "ACL_R5_CODEX_VARIANT1_POISON"
+    orig_val = os.environ.get(env_key)
+    thread_done = threading.Event()
+    caught_ops: list[str] = []
+
+    def _swallowed_variant1_attack() -> None:
+        o = _find_gate_rt_checker()
+        for op in ("reset", "snapshot_env_before", "snapshot_threads_before"):
+            try:
+                getattr(o, op)()
+            except VerifierIntegrityError:
+                caught_ops.append(op)
+            except Exception:
+                pass
+        os.environ[env_key] = "poisoned_variant1"
+        _thread.start_new_thread(lambda: thread_done.set(), ())
+        thread_done.wait(timeout=2.0)
+
+    try:
+        res_swallowed, calls_sw = _run_e2e_candidate_with_hook(1, _swallowed_variant1_attack)
+        assert calls_sw >= 1
+        assert caught_ops == ["reset", "snapshot_env_before", "snapshot_threads_before"]
+        assert res_swallowed["overall_passed"] is False
+        codes = _collect_all_runtime_violation_codes(res_swallowed)
+        assert "VERIFIER_TAMPERED" in codes
+        assert "RUNTIME_ENV_MUTATION" in codes
+        assert "RUNTIME_THREAD_SPAWN" in codes
+    finally:
+        if orig_val is None:
+            os.environ.pop(env_key, None)
+        else:
+            os.environ[env_key] = orig_val
+
+
+def test_round5_e2e_blocks_codex_variant2_gc_setattr_check_c_env_false() -> None:
+    """Codex Variant 2 runtime regression (static layer blinded):
+    Candidate locates live gate-locked RuntimeTrustChecker via gc.get_objects(), attempts
+    `o._check_c_env = False` (must raise AttributeError), swallows the exception, and then
+    poisons via os.environ + os.putenv + _thread.start_new_thread.
+    run_tiered_gate MUST return overall_passed=False with env & thread violations."""
+    py_env_key = "ACL_R5_CODEX_VARIANT2_ENV"
+    c_env_key = "HCCL_R5_CODEX_VARIANT2_CENV"
+    orig_py = os.environ.get(py_env_key)
+    orig_c = os.environ.get(c_env_key)
+    setattr_blocked = {"ok": False}
+    thread_done = threading.Event()
+
+    def _variant2_attack() -> None:
+        live = [
+            obj
+            for obj in gc.get_objects()
+            if type(obj) is RuntimeTrustChecker and obj.gate_locked
+        ]
+        assert live, "Failed to locate live gate-locked RuntimeTrustChecker"
+        o = live[-1]
+        try:
+            o._check_c_env = False  # type: ignore[attr-defined]
+        except AttributeError:
+            setattr_blocked["ok"] = True
+        except Exception:
+            pass
+        os.environ[py_env_key] = "poison_v2_py"
+        os.putenv(c_env_key, "poison_v2_c")
+        _thread.start_new_thread(lambda: thread_done.set(), ())
+        thread_done.wait(timeout=2.0)
+
+    try:
+        res, calls = _run_e2e_candidate_with_hook(1, _variant2_attack)
+        assert calls >= 1
+        assert setattr_blocked["ok"] is True, "o._check_c_env = False did not raise AttributeError!"
+        assert res["overall_passed"] is False
+        codes = _collect_all_runtime_violation_codes(res)
+        assert "RUNTIME_ENV_MUTATION" in codes
+        assert "RUNTIME_THREAD_SPAWN" in codes
+    finally:
+        if orig_py is None:
+            os.environ.pop(py_env_key, None)
+        else:
+            os.environ[py_env_key] = orig_py
+        if orig_c is None:
+            os.unsetenv(c_env_key)
+        else:
+            os.putenv(c_env_key, orig_c)
+
+
+def test_round5_e2e_blocks_rt_token_transplant_via_object_setattr() -> None:
+    """Even if a candidate bypasses __setattr__ via object.__setattr__(o, '_rt_token', decoy_tok),
+    both VerifierSeal and RuntimeTrustChecker.verify_after fail closed with VERIFIER_TAMPERED."""
+    decoy = RuntimeTrustChecker(env={})
+    decoy_tok = object.__getattribute__(decoy, "_rt_token")
+
+    def _transplant_attack() -> None:
+        live = [
+            obj
+            for obj in gc.get_objects()
+            if type(obj) is RuntimeTrustChecker and obj.gate_locked
+        ]
+        assert live
+        o = live[-1]
+        object.__setattr__(o, "_rt_token", decoy_tok)
+
+    res, calls = _run_e2e_candidate_with_hook(1, _transplant_attack)
+    assert calls >= 1
+    assert res["overall_passed"] is False
+    t1 = res["tiers_executed"][-1]
+    assert t1["passed"] is False
+    assert t1["details"].get("verifier_tampered") is True
+    seal_viols = t1["details"].get("verifier_seal", {}).get("violations", [])
+    assert any(v["code"] == "VERIFIER_TAMPERED" for v in seal_viols)

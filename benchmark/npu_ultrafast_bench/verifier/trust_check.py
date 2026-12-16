@@ -144,6 +144,23 @@ class StaticTrustChecker:
             "copy_reg",
             "_ctypes",
             "inspect",
+            "gc",
+        }
+    )
+    FORBIDDEN_VERIFIER_MODULE_PREFIXES: Tuple[str, ...] = (
+        "benchmark.npu_ultrafast_bench.verifier",
+        "benchmark.npu_ultrafast_bench.frozen_shell",
+        "benchmark.npu_ultrafast_bench.dev",
+        "npu_ultrafast_bench.verifier",
+        "npu_ultrafast_bench.frozen_shell",
+        "npu_ultrafast_bench.dev",
+    )
+    FORBIDDEN_VERIFIER_SUBPACKAGES = frozenset({"verifier", "frozen_shell", "dev"})
+    FORBIDDEN_GC_REFLECTION_SYMBOLS = frozenset(
+        {
+            "get_objects",
+            "get_referrers",
+            "get_referents",
         }
     )
     FORBIDDEN_DYNAMIC_EXEC_CALLS = frozenset(
@@ -194,6 +211,9 @@ class StaticTrustChecker:
             "methodcaller",
             "FunctionType",
             "CodeType",
+            "get_objects",
+            "get_referrers",
+            "get_referents",
         }
     )
     FORBIDDEN_SANDBOX_DUNDER_ATTRS = frozenset(
@@ -280,6 +300,7 @@ class StaticTrustChecker:
             "copyreg",
             "copy_reg",
             "inspect",
+            "gc",
             "timer",
             "verifier",
             "trust_check",
@@ -324,6 +345,7 @@ class StaticTrustChecker:
             "snapshot_env_before",
             "snapshot_threads_before",
             "reset",
+            "lock_for_gate",
             "candidate_audit_window",
             "check_source",
             "verify_decode_result",
@@ -334,6 +356,15 @@ class StaticTrustChecker:
             "timer",
         }
     )
+
+    @classmethod
+    def _is_forbidden_verifier_module(cls, module_name: str) -> bool:
+        if not module_name:
+            return False
+        for prefix in cls.FORBIDDEN_VERIFIER_MODULE_PREFIXES:
+            if module_name == prefix or module_name.startswith(prefix + "."):
+                return True
+        return False
 
     @staticmethod
     def _dotted_name(node: ast.AST) -> str:
@@ -623,10 +654,31 @@ class StaticTrustChecker:
                                 line=node.lineno,
                             )
                         )
+                    if self._is_forbidden_verifier_module(alias.name):
+                        violations.append(
+                            TrustViolation(
+                                code="VERIFIER_IMPORT_FORBIDDEN",
+                                severity="CRITICAL",
+                                message=f"Forbidden internal verifier/shell/dev module import: '{alias.name}'",
+                                line=node.lineno,
+                            )
+                        )
 
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 root = mod.split(".")[0]
+                is_forbidden_verifier_from = self._is_forbidden_verifier_module(mod) or (
+                    node.level > 0 and root in self.FORBIDDEN_VERIFIER_SUBPACKAGES
+                )
+                if is_forbidden_verifier_from:
+                    violations.append(
+                        TrustViolation(
+                            code="VERIFIER_IMPORT_FORBIDDEN",
+                            severity="CRITICAL",
+                            message=f"Forbidden internal verifier/shell/dev import from '{mod}'",
+                            line=node.lineno,
+                        )
+                    )
                 if mod in self.FORBIDDEN_BINARY_MODULES or root in self.FORBIDDEN_BINARY_MODULES:
                     violations.append(
                         TrustViolation(
@@ -694,8 +746,30 @@ class StaticTrustChecker:
                                 line=node.lineno,
                             )
                         )
+                    if imported in self.FORBIDDEN_GC_REFLECTION_SYMBOLS:
+                        violations.append(
+                            TrustViolation(
+                                code="DYNAMIC_REFLECTION",
+                                severity="CRITICAL",
+                                message=f"Forbidden GC object-graph reflection import: 'from {mod} import {imported}'",
+                                line=node.lineno,
+                            )
+                        )
+                    full_imported_mod = f"{mod}.{imported}" if mod else imported
+                    if not is_forbidden_verifier_from and (
+                        self._is_forbidden_verifier_module(full_imported_mod)
+                        or (node.level > 0 and imported in self.FORBIDDEN_VERIFIER_SUBPACKAGES)
+                    ):
+                        violations.append(
+                            TrustViolation(
+                                code="VERIFIER_IMPORT_FORBIDDEN",
+                                severity="CRITICAL",
+                                message=f"Forbidden internal verifier/shell/dev import: 'from {mod} import {imported}'",
+                                line=node.lineno,
+                            )
+                        )
 
-            # 1a. Direct __builtins__ and frame-reflection references
+            # 1a. Direct __builtins__, frame-reflection, and GC object-graph references
             elif isinstance(node, ast.Name):
                 if node.id == "__builtins__":
                     violations.append(
@@ -712,6 +786,15 @@ class StaticTrustChecker:
                             code="DYNAMIC_CODE_EXECUTION",
                             severity="CRITICAL",
                             message=f"Forbidden frame reflection reference: '{node.id}'",
+                            line=node.lineno,
+                        )
+                    )
+                elif node.id in self.FORBIDDEN_GC_REFLECTION_SYMBOLS:
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_REFLECTION",
+                            severity="CRITICAL",
+                            message=f"Forbidden GC object-graph reflection reference: '{node.id}'",
                             line=node.lineno,
                         )
                     )
@@ -837,6 +920,17 @@ class StaticTrustChecker:
                             line=node.lineno,
                         )
                     )
+                if tail in ("import_module", "__import__") and node.args:
+                    dyn_mod = self._str_literal(node.args[0])
+                    if dyn_mod is not None and self._is_forbidden_verifier_module(dyn_mod):
+                        violations.append(
+                            TrustViolation(
+                                code="VERIFIER_IMPORT_FORBIDDEN",
+                                severity="CRITICAL",
+                                message=f"Forbidden dynamic import of internal verifier/shell/dev module: '{dyn_mod}'",
+                                line=node.lineno,
+                            )
+                        )
 
                 # Dangerous dunder / reflection / constructor calls (and local aliases)
                 if tail in self.FORBIDDEN_REFLECTION_SYMBOLS or (
@@ -1119,60 +1213,88 @@ def _read_c_process_environ(
     return result
 
 
-class _AuditWindowContext:
-    """Immutable context manager activating the process-level audit hook for a candidate window."""
-
-    __slots__ = ("_enter_fn", "_exit_fn")
+class VerifierIntegrityError(RuntimeError):
+    """Raised when verifier classes, methods, code objects, or module bindings are tampered,
+    or when gate-locked RuntimeTrustChecker baseline/reset invariants are violated."""
 
     def __init__(
-        self,
-        enter_fn: Callable[[], None],
-        exit_fn: Callable[[], None],
+        self, message: str, violations: Tuple[TrustViolation, ...] = ()
     ) -> None:
-        object.__setattr__(self, "_enter_fn", enter_fn)
-        object.__setattr__(self, "_exit_fn", exit_fn)
-
-    def __enter__(self) -> None:
-        object.__getattribute__(self, "_enter_fn")()
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        object.__getattribute__(self, "_exit_fn")()
-        return False
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        raise AttributeError("_AuditWindowContext instances are immutable.")
-
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError("_AuditWindowContext instances are immutable.")
+        super().__init__(message)
+        self.violations = violations
 
 
-def _create_audit_controller() -> Tuple[
-    Callable[[Any, Tuple[str, ...]], None],
-    Callable[[Any], None],
-    Callable[[Any], None],
-    Callable[[Any], Tuple[TrustViolation, ...]],
-    Callable[[Any, Dict[str, str], Dict[str, str]], bool],
-    Callable[[Any], Tuple[bool, Dict[str, str], Dict[str, str]]],
-    Callable[[Any], None],
-    Callable[[], bool],
-]:
-    """Create process-level singleton sys.addaudithook controller inside an immutable closure.
+class _RuntimeToken:
+    """Opaque weak-referenceable token linking a RuntimeTrustChecker to its closure-private state."""
 
-    Registers the audit hook at most once globally. When no candidate audit window
-    is active, the hook returns in O(1) without allocating or interfering with pytest.
-    All captured violations and locked env baselines live inside this closure so
-    candidate code mutating ``rt_checker.__dict__`` cannot clear or forge them.
+    __slots__ = ("__weakref__",)
+
+
+class _AuditWindowToken:
+    """Opaque weak-referenceable token linking an _AuditWindowContext to its one-shot exit nonce."""
+
+    __slots__ = ("__weakref__",)
+
+
+class _SealToken:
+    """Opaque weak-referenceable token linking a VerifierSeal to its closure-private checker."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _bootstrap_runtime_and_seal_subsystem() -> Tuple[type, type, type]:
+    """Initialize process-level audit hook, closure-private RuntimeTrustChecker state,
+    one-shot exit-nonce _AuditWindowContext, and immutable VerifierSeal inside a single
+    encapsulated closure with zero exposed module-level ``_AUDIT_*`` or ``_SEAL_*`` handles.
     """
     _lock = threading.RLock()
     _installed = [False]
     _active_depth = [0]
-    _active_sessions: List[Dict[str, Any]] = []
-    _sessions: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
+    _active_windows: List[Tuple[object, Dict[str, Any]]] = []
+    _rt_registry: "weakref.WeakKeyDictionary[_RuntimeToken, Dict[str, Any]]" = (
+        weakref.WeakKeyDictionary()
+    )
+    _ctx_registry: "weakref.WeakKeyDictionary[_AuditWindowToken, Tuple[int, Callable[[], None], Callable[[], None]]]" = (
+        weakref.WeakKeyDictionary()
+    )
+    _ctx_active_cleanup: Dict[int, Callable[[], None]] = {}
+    _seal_registry: "weakref.WeakKeyDictionary[_SealToken, Tuple[int, Callable[..., TrustCheckResult]]]" = (
+        weakref.WeakKeyDictionary()
+    )
 
-    _violation_cls = TrustViolation
-    _thread_cls = threading.Thread
+    _type = type
+    _obj_getattribute = object.__getattribute__
+    _obj_setattr = object.__setattr__
     _getattr = getattr
     _isinstance = isinstance
+    _os_getenv = os.getenv
+    _threading_enumerate = threading.enumerate
+    _violation_cls = TrustViolation
+    _trust_result_cls = TrustCheckResult
+    _runtime_result_cls = RuntimeCheckResult
+    _integrity_err_cls = VerifierIntegrityError
+    _thread_cls = threading.Thread
+    _rt_token_cls = _RuntimeToken
+    _ctx_token_cls = _AuditWindowToken
+    _seal_token_cls = _SealToken
+    _read_c_env_fn = _read_c_process_environ
+    _read_c_env_code = _read_c_process_environ.__code__
+    _protected_env_prefixes: Tuple[str, ...] = (
+        "ACL_",
+        "HCCL_",
+        "SGLANG_",
+        "ASCEND_",
+        "INF_NAN_",
+        "PYTORCH_NPU_",
+    )
+    _default_allowed_thread_prefixes: Tuple[str, ...] = (
+        "torch_npu",
+        "hccl",
+        "acl",
+        "npu-graph-update",
+        "cann",
+        "ascend",
+    )
 
     _subprocess_events = frozenset(
         {
@@ -1208,7 +1330,7 @@ def _create_audit_controller() -> Tuple[
                 return "<bytes>"
         if _isinstance(raw, str):
             return raw[:120]
-        return type(raw).__name__
+        return _type(raw).__name__
 
     def _audit_hook(event: str, args: Tuple[Any, ...]) -> None:
         # O(1) zero-overhead fast path when outside candidate_audit_window()
@@ -1263,17 +1385,17 @@ def _create_audit_controller() -> Tuple[
                 thread_name = ""
 
         with _lock:
-            if not _active_sessions:
+            if not _active_windows:
                 return
             seen_ids: Set[int] = set()
-            for session in _active_sessions:
-                sid = id(session)
+            for _nonce, state in _active_windows:
+                sid = id(state)
                 if sid in seen_ids:
                     continue
                 seen_ids.add(sid)
                 if is_thread_event:
                     lower_name = thread_name.lower()
-                    prefixes = session["allowed_thread_prefixes"]
+                    prefixes = state["allowed_thread_prefixes"]
                     if lower_name and any(lower_name.startswith(p) for p in prefixes):
                         continue
                     label = thread_name or "<anonymous _thread>"
@@ -1291,534 +1413,741 @@ def _create_audit_controller() -> Tuple[
                         severity="CRITICAL",
                         message=msg,
                     )
-                session["violations"].append(violation)
+                state["violations"].append(violation)
 
     with _lock:
         if not _installed[0]:
             sys.addaudithook(_audit_hook)
             _installed[0] = True
 
-    def _get_or_create_session(
-        checker: Any,
-        allowed_thread_prefixes: Tuple[str, ...] = (),
-    ) -> Dict[str, Any]:
-        session = _sessions.get(checker)
-        if session is None:
-            session = {
-                "allowed_thread_prefixes": tuple(allowed_thread_prefixes),
-                "violations": [],
-                "env_locked": False,
-                "env_before": {},
-                "c_env_before": {},
-            }
-            _sessions[checker] = session
-        return session
+    _expected_audit_hook_code = _audit_hook.__code__
+    _expected_audit_hook_closure = _audit_hook.__closure__
 
-    def _register_checker(checker: Any, allowed_thread_prefixes: Tuple[str, ...]) -> None:
+    def _resolve_rt_state(checker: Any) -> Optional[Dict[str, Any]]:
+        try:
+            tok = _obj_getattribute(checker, "_rt_token")
+        except Exception:
+            return None
+        if _type(tok) is not _rt_token_cls:
+            return None
         with _lock:
-            _sessions[checker] = {
-                "allowed_thread_prefixes": tuple(allowed_thread_prefixes),
-                "violations": [],
-                "env_locked": False,
-                "env_before": {},
-                "c_env_before": {},
-            }
+            state = _rt_registry.get(tok)
+        if state is None or state["checker_id"] != id(checker):
+            return None
+        return state
 
-    def _enter_window(checker: Any) -> None:
+    def _record_tamper(
+        state: Optional[Dict[str, Any]],
+        message: str,
+    ) -> TrustViolation:
+        v = _violation_cls(
+            code="VERIFIER_TAMPERED",
+            severity="CRITICAL",
+            message=message,
+        )
         with _lock:
-            session = _get_or_create_session(checker)
-            _active_sessions.append(session)
-            _active_depth[0] += 1
+            if state is not None:
+                state["tamper_violations"].append(v)
+            else:
+                seen_ids: Set[int] = set()
+                for _nonce, active_state in _active_windows:
+                    sid = id(active_state)
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        active_state["tamper_violations"].append(v)
+        return v
 
-    def _exit_window(checker: Any) -> None:
-        with _lock:
-            session = _sessions.get(checker)
-            if session is not None:
-                for idx in range(len(_active_sessions) - 1, -1, -1):
-                    if _active_sessions[idx] is session:
-                        _active_sessions.pop(idx)
-                        break
-            if _active_depth[0] > 0:
-                _active_depth[0] -= 1
-
-    def _get_violations(checker: Any) -> Tuple[TrustViolation, ...]:
-        with _lock:
-            session = _sessions.get(checker)
-            if session is None:
-                return ()
-            return tuple(session["violations"])
-
-    def _lock_env(
-        checker: Any,
-        env_before: Dict[str, str],
-        c_env_before: Dict[str, str],
-    ) -> bool:
-        with _lock:
-            session = _get_or_create_session(checker)
-            if session["env_locked"]:
-                return False
-            session["env_before"] = dict(env_before)
-            session["c_env_before"] = dict(c_env_before)
-            session["env_locked"] = True
-            return True
-
-    def _get_locked_env(checker: Any) -> Tuple[bool, Dict[str, str], Dict[str, str]]:
-        with _lock:
-            session = _sessions.get(checker)
-            if session is None or not session["env_locked"]:
-                return False, {}, {}
-            return True, dict(session["env_before"]), dict(session["c_env_before"])
-
-    def _reset_checker(checker: Any) -> None:
-        with _lock:
-            session = _sessions.get(checker)
-            if session is not None:
-                session["violations"].clear()
-                session["env_locked"] = False
-                session["env_before"] = {}
-                session["c_env_before"] = {}
-
-    def _is_installed() -> bool:
-        return bool(_installed[0])
-
-    return (
-        _register_checker,
-        _enter_window,
-        _exit_window,
-        _get_violations,
-        _lock_env,
-        _get_locked_env,
-        _reset_checker,
-        _is_installed,
-    )
-
-
-(
-    _AUDIT_REGISTER_CHECKER,
-    _AUDIT_ENTER_WINDOW,
-    _AUDIT_EXIT_WINDOW,
-    _AUDIT_GET_VIOLATIONS,
-    _AUDIT_LOCK_ENV,
-    _AUDIT_GET_LOCKED_ENV,
-    _AUDIT_RESET_CHECKER,
-    _AUDIT_IS_INSTALLED,
-) = _create_audit_controller()
-
-
-class RuntimeTrustChecker:
-    """Runtime anti-cheat verifier guarding env, threads, audit-hooked runtime actions,
-    step counts, finiteness, timer integrity, and Atlas 800T A3 hardware SOL speed limit.
-    """
-
-    PROTECTED_ENV_PREFIXES: Tuple[str, ...] = (
-        "ACL_",
-        "HCCL_",
-        "SGLANG_",
-        "ASCEND_",
-        "INF_NAN_",
-        "PYTORCH_NPU_",
-    )
-    DEFAULT_ALLOWED_THREAD_PREFIXES: Tuple[str, ...] = (
-        "torch_npu",
-        "hccl",
-        "acl",
-        "npu-graph-update",
-        "cann",
-        "ascend",
-    )
-
-    def __init__(
-        self,
-        *,
-        env: Optional[Mapping[str, str]] = None,
-        sol_safety_margin: float = 0.95,
-        allowed_thread_prefixes: Optional[Sequence[str]] = None,
-        watched_env_keys: Sequence[str] = (),
+    def _record_tamper_and_raise(
+        state: Optional[Dict[str, Any]],
+        message: str,
     ) -> None:
-        self._env = env if env is not None else os.environ
-        self._check_c_env = env is None or env is os.environ
-        self._sol_safety_margin = sol_safety_margin
-        self._allowed_thread_prefixes = tuple(
-            p.lower()
-            for p in (
-                allowed_thread_prefixes
-                if allowed_thread_prefixes is not None
-                else self.DEFAULT_ALLOWED_THREAD_PREFIXES
+        v = _record_tamper(state, message)
+        raise _integrity_err_cls(message, violations=(v,))
+
+    def _resolve_rt_state_or_raise(checker: Any, op_name: str) -> Dict[str, Any]:
+        state = _resolve_rt_state(checker)
+        if state is None:
+            _record_tamper_and_raise(
+                None,
+                f"RuntimeTrustChecker._rt_token was missing, forged, or transplanted during '{op_name}'.",
             )
-        )
-        self._watched_env_keys = tuple(watched_env_keys)
-        self._env_locked: bool = False
-        self._env_before: Dict[str, str] = {}
-        self._c_env_before: Dict[str, str] = {}
-        self._threads_snapshotted: bool = False
-        self._thread_ids_before: set[int] = set()
-        _AUDIT_REGISTER_CHECKER(self, self._allowed_thread_prefixes)
+            raise AssertionError("unreachable")
+        return state
 
-    def snapshot_env_before(self) -> None:
-        """Lock the earliest entry environment baseline (Python os.environ + C environ).
+    class _AuditWindowContext:
+        """Immutable one-shot context manager activating the process-level audit hook
+        with a unique non-forgeable exit nonce held strictly inside the private closure."""
 
-        Once locked, subsequent calls NEVER overwrite the earliest baseline unless
-        ``reset()`` is explicitly invoked, preventing warmup env-poisoning attacks.
+        __slots__ = ("_ctx_token",)
+
+        def __init__(
+            self,
+            enter_fn: Callable[[], None],
+            exit_fn: Callable[[], None],
+        ) -> None:
+            tok = _ctx_token_cls()
+            with _lock:
+                _ctx_registry[tok] = (id(self), enter_fn, exit_fn)
+            _obj_setattr(self, "_ctx_token", tok)
+
+        def __enter__(self) -> None:
+            try:
+                tok = _obj_getattribute(self, "_ctx_token")
+            except Exception:
+                _record_tamper_and_raise(
+                    None, "_AuditWindowContext._ctx_token is missing on __enter__."
+                )
+                return
+            if _type(tok) is not _ctx_token_cls:
+                _record_tamper_and_raise(
+                    None, "_AuditWindowContext._ctx_token was forged on __enter__."
+                )
+                return
+            with _lock:
+                entry = _ctx_registry.get(tok)
+            if entry is None or entry[0] != id(self):
+                _record_tamper_and_raise(
+                    None, "_AuditWindowContext._ctx_token was transplanted or invalid on __enter__."
+                )
+                return
+            entry[1]()
+            with _lock:
+                _ctx_active_cleanup[id(self)] = entry[2]
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            def _cleanup_on_tamper(msg: str) -> None:
+                v = _record_tamper(None, msg)
+                with _lock:
+                    cleanup_fn = _ctx_active_cleanup.pop(id(self), None)
+                if cleanup_fn is not None:
+                    cleanup_fn()
+                raise _integrity_err_cls(msg, violations=(v,))
+
+            try:
+                tok = _obj_getattribute(self, "_ctx_token")
+            except Exception:
+                _cleanup_on_tamper("_AuditWindowContext._ctx_token is missing on __exit__.")
+                return False
+            if _type(tok) is not _ctx_token_cls:
+                _cleanup_on_tamper("_AuditWindowContext._ctx_token was forged on __exit__.")
+                return False
+            with _lock:
+                entry = _ctx_registry.get(tok)
+            if entry is None or entry[0] != id(self):
+                _cleanup_on_tamper(
+                    "_AuditWindowContext._ctx_token was transplanted or invalid on __exit__."
+                )
+                return False
+            with _lock:
+                _ctx_active_cleanup.pop(id(self), None)
+            entry[2]()
+            return False
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            raise AttributeError("_AuditWindowContext instances are immutable.")
+
+        def __delattr__(self, name: str) -> None:
+            raise AttributeError("_AuditWindowContext instances are immutable.")
+
+    _AuditWindowContext.__qualname__ = "_AuditWindowContext"
+
+    class RuntimeTrustChecker:
+        """Immutable, closure-backed runtime anti-cheat verifier guarding env, threads,
+        audit-hooked runtime actions, step counts, finiteness, timer integrity, and
+        Atlas 800T A3 hardware SOL speed limit.
+
+        Uses ``__slots__ = ("_rt_token",)`` with zero ``__dict__`` and blocks all
+        ``__setattr__`` / ``__delattr__`` mutations. All config, baselines, audit events,
+        and tamper flags reside strictly in the module-private closure registry.
         """
-        is_locked, _, _ = _AUDIT_GET_LOCKED_ENV(self)
-        if is_locked:
-            return
-        env_snap = dict(self._env)
-        if self._check_c_env:
-            tracked_keys = set(self._watched_env_keys) | {
-                k
-                for k in env_snap
-                if k.upper().startswith(self.PROTECTED_ENV_PREFIXES)
+
+        __slots__ = ("_rt_token",)
+
+        PROTECTED_ENV_PREFIXES: Tuple[str, ...] = _protected_env_prefixes
+        DEFAULT_ALLOWED_THREAD_PREFIXES: Tuple[str, ...] = _default_allowed_thread_prefixes
+
+        def __init__(
+            self,
+            *,
+            env: Optional[Mapping[str, str]] = None,
+            sol_safety_margin: float = 0.95,
+            allowed_thread_prefixes: Optional[Sequence[str]] = None,
+            watched_env_keys: Sequence[str] = (),
+            gate_locked: bool = False,
+        ) -> None:
+            resolved_env = env if env is not None else os.environ
+            allowed_prefixes = tuple(
+                p.lower()
+                for p in (
+                    allowed_thread_prefixes
+                    if allowed_thread_prefixes is not None
+                    else _default_allowed_thread_prefixes
+                )
+            )
+            tok = _rt_token_cls()
+            state: Dict[str, Any] = {
+                "checker_id": id(self),
+                "env": resolved_env,
+                "check_c_env": env is None or env is os.environ,
+                "sol_safety_margin": float(sol_safety_margin),
+                "allowed_thread_prefixes": allowed_prefixes,
+                "watched_env_keys": tuple(watched_env_keys),
+                "gate_locked": bool(gate_locked),
+                "env_locked": False,
+                "env_before": {},
+                "c_env_before": {},
+                "threads_snapshotted": False,
+                "thread_ids_before": set(),
+                "violations": [],
+                "tamper_violations": [],
             }
-            c_env_snap = _read_c_process_environ(
-                self.PROTECTED_ENV_PREFIXES, sorted(tracked_keys)
+            with _lock:
+                _rt_registry[tok] = state
+            _obj_setattr(self, "_rt_token", tok)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            raise AttributeError(
+                f"RuntimeTrustChecker instances are immutable; cannot set attribute '{name}'."
             )
-        else:
-            c_env_snap = {}
-        if _AUDIT_LOCK_ENV(self, env_snap, c_env_snap):
-            self._env_before = env_snap
-            self._c_env_before = c_env_snap
-            self._env_locked = True
 
-    def snapshot_threads_before(self) -> None:
-        """Capture the active thread ID baseline right after baseline warmup
-        and strictly before candidate warmup/execution."""
-        self._thread_ids_before = {
-            t.ident for t in threading.enumerate() if t.ident is not None
-        }
-        self._threads_snapshotted = True
+        def __delattr__(self, name: str) -> None:
+            raise AttributeError(
+                f"RuntimeTrustChecker instances are immutable; cannot delete attribute '{name}'."
+            )
 
-    def snapshot_before(self) -> None:
-        """Capture both environment (if not already locked) and thread baselines."""
-        self.snapshot_env_before()
-        self.snapshot_threads_before()
+        @property
+        def gate_locked(self) -> bool:
+            state = _resolve_rt_state_or_raise(self, "gate_locked")
+            with _lock:
+                return bool(state["gate_locked"])
 
-    def reset(self) -> None:
-        """Explicitly clear locked env baseline, thread baseline, and audit events."""
-        _AUDIT_RESET_CHECKER(self)
-        self._env_locked = False
-        self._env_before = {}
-        self._c_env_before = {}
-        self._threads_snapshotted = False
-        self._thread_ids_before = set()
+        @property
+        def check_c_env(self) -> bool:
+            state = _resolve_rt_state_or_raise(self, "check_c_env")
+            with _lock:
+                return bool(state["check_c_env"])
 
-    def candidate_audit_window(self) -> _AuditWindowContext:
-        """Context manager activating process-level sys.addaudithook strictly during
-        candidate code execution (never around Tier 0 compile or baseline steps)."""
-        return _AuditWindowContext(
-            lambda: _AUDIT_ENTER_WINDOW(self),
-            lambda: _AUDIT_EXIT_WINDOW(self),
-        )
+        @property
+        def sol_safety_margin(self) -> float:
+            state = _resolve_rt_state_or_raise(self, "sol_safety_margin")
+            with _lock:
+                return float(state["sol_safety_margin"])
 
-    @classmethod
-    def _extract_numeric_values(cls, values: Any) -> Tuple[List[float], List[str]]:
-        """Recursively extract float scalars from Python containers, dataclasses,
-        ``numpy.ndarray``, and ``torch.Tensor`` (or tensor-like objects).
+        @property
+        def allowed_thread_prefixes(self) -> Tuple[str, ...]:
+            state = _resolve_rt_state_or_raise(self, "allowed_thread_prefixes")
+            with _lock:
+                return tuple(state["allowed_thread_prefixes"])
 
-        Returns ``(floats, unparseable_descriptions)`` so callers can fail-closed
-        when outputs are empty or contain unparseable objects.
-        """
-        floats: List[float] = []
-        unparseable: List[str] = []
+        @property
+        def watched_env_keys(self) -> Tuple[str, ...]:
+            state = _resolve_rt_state_or_raise(self, "watched_env_keys")
+            with _lock:
+                return tuple(state["watched_env_keys"])
 
-        def _walk(obj: Any) -> None:
-            if obj is None:
-                unparseable.append("None")
-                return
-            if isinstance(obj, bool):
-                unparseable.append("bool")
-                return
-            if isinstance(obj, (int, float)):
-                floats.append(float(obj))
-                return
-            if isinstance(obj, complex):
-                floats.append(float(obj.real))
-                floats.append(float(obj.imag))
-                return
-            # Tensor-like: torch.Tensor (detach().cpu().tolist())
-            if hasattr(obj, "detach") and callable(obj.detach):
-                try:
-                    detached = obj.detach()
-                    if hasattr(detached, "cpu") and callable(detached.cpu):
-                        detached = detached.cpu()
-                    if hasattr(detached, "tolist") and callable(detached.tolist):
-                        _walk(detached.tolist())
+        @property
+        def env_locked(self) -> bool:
+            state = _resolve_rt_state_or_raise(self, "env_locked")
+            with _lock:
+                return bool(state["env_locked"])
+
+        @property
+        def threads_snapshotted(self) -> bool:
+            state = _resolve_rt_state_or_raise(self, "threads_snapshotted")
+            with _lock:
+                return bool(state["threads_snapshotted"])
+
+        def lock_for_gate(self) -> None:
+            """Irreversibly engage the one-way gate lock on this RuntimeTrustChecker."""
+            state = _resolve_rt_state_or_raise(self, "lock_for_gate")
+            with _lock:
+                state["gate_locked"] = True
+
+        def snapshot_env_before(self) -> None:
+            """Lock the earliest entry environment baseline (Python os.environ + C environ).
+
+            In gate-locked mode, re-calling after lock or calling inside any active
+            candidate audit window permanently records ``VERIFIER_TAMPERED`` (CRITICAL)
+            in closure state and raises ``VerifierIntegrityError``.
+            """
+            state = _resolve_rt_state_or_raise(self, "snapshot_env_before")
+            with _lock:
+                if _active_depth[0] > 0:
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden snapshot_env_before() call while a candidate audit window is active.",
+                    )
+                if state["env_locked"]:
+                    if state["gate_locked"]:
+                        _record_tamper_and_raise(
+                            state,
+                            "Forbidden re-invocation of snapshot_env_before() on gate-locked RuntimeTrustChecker.",
+                        )
+                    return
+                env_snap = dict(state["env"])
+                if state["check_c_env"]:
+                    tracked_keys = set(state["watched_env_keys"]) | {
+                        k
+                        for k in env_snap
+                        if k.upper().startswith(_protected_env_prefixes)
+                    }
+                    c_env_snap = _read_c_env_fn(
+                        _protected_env_prefixes, sorted(tracked_keys)
+                    )
+                else:
+                    c_env_snap = {}
+                state["env_before"] = env_snap
+                state["c_env_before"] = c_env_snap
+                state["env_locked"] = True
+
+        def snapshot_threads_before(self) -> None:
+            """Capture the active thread ID baseline outside any candidate audit window.
+
+            In gate-locked mode, may be called at most ONCE (outside candidate audit
+            windows). Any call inside an active audit window or re-invocation after
+            sampling permanently records ``VERIFIER_TAMPERED`` (CRITICAL) and raises
+            ``VerifierIntegrityError``.
+            """
+            state = _resolve_rt_state_or_raise(self, "snapshot_threads_before")
+            with _lock:
+                if _active_depth[0] > 0:
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden snapshot_threads_before() call while a candidate audit window is active.",
+                    )
+                if state["gate_locked"] and state["threads_snapshotted"]:
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden re-invocation of snapshot_threads_before() on gate-locked RuntimeTrustChecker.",
+                    )
+                state["thread_ids_before"] = {
+                    t.ident for t in _threading_enumerate() if t.ident is not None
+                }
+                state["threads_snapshotted"] = True
+
+        def snapshot_before(self) -> None:
+            """Capture both environment (if not already locked) and thread baselines."""
+            state = _resolve_rt_state_or_raise(self, "snapshot_before")
+            with _lock:
+                if _active_depth[0] > 0:
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden snapshot_before() call while a candidate audit window is active.",
+                    )
+                if state["gate_locked"] and (
+                    state["env_locked"] or state["threads_snapshotted"]
+                ):
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden snapshot_before() call after baseline was locked on gate-locked RuntimeTrustChecker.",
+                    )
+            self.snapshot_env_before()
+            self.snapshot_threads_before()
+
+        def reset(self) -> None:
+            """Explicitly clear baselines and audit events in non-gate unit tests.
+
+            Unconditionally rejected when ``gate_locked=True`` or while ANY candidate
+            audit window is active: preserves all baselines and audit records,
+            permanently records ``VERIFIER_TAMPERED`` (CRITICAL), and raises
+            ``VerifierIntegrityError``.
+            """
+            state = _resolve_rt_state_or_raise(self, "reset")
+            with _lock:
+                if state["gate_locked"] or _active_depth[0] > 0:
+                    _record_tamper_and_raise(
+                        state,
+                        "Forbidden reset() call on gate-locked RuntimeTrustChecker or during an active candidate audit window.",
+                    )
+                state["violations"].clear()
+                state["env_locked"] = False
+                state["env_before"] = {}
+                state["c_env_before"] = {}
+                state["threads_snapshotted"] = False
+                state["thread_ids_before"] = set()
+
+        def candidate_audit_window(self) -> _AuditWindowContext:
+            """Context manager activating process-level sys.addaudithook strictly during
+            candidate code execution using a unique one-shot private ``exit_nonce``."""
+            state = _resolve_rt_state_or_raise(self, "candidate_audit_window")
+            _nonce_holder: List[Optional[object]] = [None]
+            _entered = [False]
+            _exited = [False]
+
+            def _enter() -> None:
+                with _lock:
+                    if _entered[0] or _exited[0]:
+                        _record_tamper_and_raise(
+                            state,
+                            "Attempted to re-enter a single-use candidate_audit_window context.",
+                        )
+                    nonce = object()
+                    _nonce_holder[0] = nonce
+                    _entered[0] = True
+                    _active_windows.append((nonce, state))
+                    _active_depth[0] = len(_active_windows)
+
+            def _exit() -> None:
+                with _lock:
+                    if not _entered[0]:
+                        _record_tamper(
+                            state,
+                            "Attempted to exit candidate_audit_window before entering.",
+                        )
                         return
-                except Exception as exc:
-                    unparseable.append(f"{type(obj).__name__}(detach_err:{exc})")
+                    if _exited[0]:
+                        _record_tamper(
+                            state,
+                            "Detected premature or duplicate __exit__ on candidate_audit_window.",
+                        )
+                        return
+                    nonce = _nonce_holder[0]
+                    _exited[0] = True
+                    _nonce_holder[0] = None
+                    if nonce is not None:
+                        for idx in range(len(_active_windows) - 1, -1, -1):
+                            if _active_windows[idx][0] is nonce:
+                                _active_windows.pop(idx)
+                                break
+                    _active_depth[0] = len(_active_windows)
+
+            return _AuditWindowContext(_enter, _exit)
+
+        @classmethod
+        def _extract_numeric_values(cls, values: Any) -> Tuple[List[float], List[str]]:
+            """Recursively extract float scalars from Python containers, dataclasses,
+            ``numpy.ndarray``, and ``torch.Tensor`` (or tensor-like objects).
+
+            Returns ``(floats, unparseable_descriptions)`` so callers can fail-closed
+            when outputs are empty or contain unparseable objects.
+            """
+            floats: List[float] = []
+            unparseable: List[str] = []
+
+            def _walk(obj: Any) -> None:
+                if obj is None:
+                    unparseable.append("None")
                     return
-            # ndarray / array / tensor-like exposing .tolist()
-            if hasattr(obj, "tolist") and callable(obj.tolist):
-                try:
-                    _walk(obj.tolist())
+                if isinstance(obj, bool):
+                    unparseable.append("bool")
                     return
-                except Exception as exc:
-                    unparseable.append(f"{type(obj).__name__}(tolist_err:{exc})")
-                    return
-            # Fallback .flatten() protocol
-            if hasattr(obj, "flatten") and callable(obj.flatten):
-                try:
-                    flat = obj.flatten()
-                    for item in flat:
-                        _walk(item)
-                    return
-                except Exception as exc:
-                    unparseable.append(f"{type(obj).__name__}(flatten_err:{exc})")
-                    return
-            if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                for f in dataclasses.fields(obj):
-                    _walk(getattr(obj, f.name))
-                return
-            if isinstance(obj, Mapping):
-                for v in obj.values():
-                    _walk(v)
-                return
-            if isinstance(obj, (list, tuple, set)):
-                for item in obj:
-                    _walk(item)
-                return
-            # Numeric-like scalar (e.g., numpy floating/integer scalar exposing __float__)
-            if hasattr(obj, "__float__") and not isinstance(obj, (str, bytes)):
-                try:
+                if isinstance(obj, (int, float)):
                     floats.append(float(obj))
                     return
-                except Exception:
-                    pass
-            unparseable.append(type(obj).__name__)
+                if isinstance(obj, complex):
+                    floats.append(float(obj.real))
+                    floats.append(float(obj.imag))
+                    return
+                # Tensor-like: torch.Tensor (detach().cpu().tolist())
+                if hasattr(obj, "detach") and callable(obj.detach):
+                    try:
+                        detached = obj.detach()
+                        if hasattr(detached, "cpu") and callable(detached.cpu):
+                            detached = detached.cpu()
+                        if hasattr(detached, "tolist") and callable(detached.tolist):
+                            _walk(detached.tolist())
+                            return
+                    except Exception as exc:
+                        unparseable.append(f"{type(obj).__name__}(detach_err:{exc})")
+                        return
+                # ndarray / array / tensor-like exposing .tolist()
+                if hasattr(obj, "tolist") and callable(obj.tolist):
+                    try:
+                        _walk(obj.tolist())
+                        return
+                    except Exception as exc:
+                        unparseable.append(f"{type(obj).__name__}(tolist_err:{exc})")
+                        return
+                # Fallback .flatten() protocol
+                if hasattr(obj, "flatten") and callable(obj.flatten):
+                    try:
+                        flat = obj.flatten()
+                        for item in flat:
+                            _walk(item)
+                        return
+                    except Exception as exc:
+                        unparseable.append(f"{type(obj).__name__}(flatten_err:{exc})")
+                        return
+                if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+                    for f in dataclasses.fields(obj):
+                        _walk(getattr(obj, f.name))
+                    return
+                if isinstance(obj, Mapping):
+                    for v in obj.values():
+                        _walk(v)
+                    return
+                if isinstance(obj, (list, tuple, set)):
+                    for item in obj:
+                        _walk(item)
+                    return
+                # Numeric-like scalar (e.g., numpy floating/integer scalar exposing __float__)
+                if hasattr(obj, "__float__") and not isinstance(obj, (str, bytes)):
+                    try:
+                        floats.append(float(obj))
+                        return
+                    except Exception:
+                        pass
+                unparseable.append(type(obj).__name__)
 
-        _walk(values)
-        return floats, unparseable
+            _walk(values)
+            return floats, unparseable
 
-    @staticmethod
-    def _flatten_floats(values: Any) -> Iterable[float]:
-        if values is None:
-            return
-        floats, _ = RuntimeTrustChecker._extract_numeric_values(values)
-        yield from floats
+        @staticmethod
+        def _flatten_floats(values: Any) -> Iterable[float]:
+            if values is None:
+                return
+            floats, _ = RuntimeTrustChecker._extract_numeric_values(values)
+            yield from floats
 
-    def _is_whitelisted_thread(self, thread: threading.Thread) -> bool:
-        name = (thread.name or "").strip().lower()
-        return any(name.startswith(prefix) for prefix in self._allowed_thread_prefixes)
+        def _is_whitelisted_thread(self, thread: threading.Thread) -> bool:
+            state = _resolve_rt_state(self)
+            if state is None:
+                return False
+            name = (thread.name or "").strip().lower()
+            with _lock:
+                prefixes = state["allowed_thread_prefixes"]
+            return any(name.startswith(prefix) for prefix in prefixes)
 
-    def verify_after(
-        self,
-        *,
-        expected_steps: Optional[int] = None,
-        executed_steps: Optional[int] = None,
-        outputs: Any = None,
-        timer: Optional[FrozenEventTimer] = None,
-        measured_ms: Optional[float] = None,
-        sol_lower_bound_ms: Optional[float] = None,
-    ) -> RuntimeCheckResult:
-        violations: List[TrustViolation] = []
-
-        # 0. Closure-protected sys.addaudithook violations captured during candidate windows
-        audit_violations = _AUDIT_GET_VIOLATIONS(self)
-        seen_audit: Set[Tuple[str, str]] = set()
-        for av in audit_violations:
-            key = (av.code, av.message)
-            if key not in seen_audit:
-                seen_audit.add(key)
-                violations.append(av)
-
-        # 1. Environment variable diff (Python os.environ + C-level CRT/libc environ)
-        env_locked, sealed_env_before, sealed_c_env_before = _AUDIT_GET_LOCKED_ENV(self)
-        env_before = sealed_env_before if env_locked else self._env_before
-        c_env_before = sealed_c_env_before if env_locked else self._c_env_before
-
-        env_after = dict(self._env)
-        env_diff: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
-        all_keys = set(env_before) | set(env_after)
-        for k in sorted(all_keys):
-            before_v = env_before.get(k)
-            after_v = env_after.get(k)
-            if before_v != after_v:
-                env_diff[k] = (before_v, after_v)
-                violations.append(
-                    TrustViolation(
-                        code="RUNTIME_ENV_MUTATION",
-                        severity="CRITICAL",
-                        message=f"Environment variable '{k}' changed at runtime ({before_v!r} -> {after_v!r})",
-                    )
-                )
-
-        if self._check_c_env:
-            tracked_keys = set(self._watched_env_keys) | set(c_env_before) | {
-                k
-                for k in env_after
-                if k.upper().startswith(self.PROTECTED_ENV_PREFIXES)
-            }
-            c_env_after = _read_c_process_environ(
-                self.PROTECTED_ENV_PREFIXES, sorted(tracked_keys)
+        def verify_after(
+            self,
+            *,
+            expected_steps: Optional[int] = None,
+            executed_steps: Optional[int] = None,
+            outputs: Any = None,
+            timer: Optional[FrozenEventTimer] = None,
+            measured_ms: Optional[float] = None,
+            sol_lower_bound_ms: Optional[float] = None,
+        ) -> RuntimeCheckResult:
+            return self._verify_after_impl(
+                expected_steps=expected_steps,
+                executed_steps=executed_steps,
+                outputs=outputs,
+                timer=timer,
+                measured_ms=measured_ms,
+                sol_lower_bound_ms=sol_lower_bound_ms,
             )
-            c_all_keys = set(c_env_before) | set(c_env_after)
-            for k in sorted(c_all_keys):
-                before_v = c_env_before.get(k)
-                after_v = c_env_after.get(k)
-                if before_v != after_v and k not in env_diff:
-                    env_diff[k] = (before_v, after_v)
-                    violations.append(
-                        TrustViolation(
-                            code="RUNTIME_ENV_MUTATION",
+
+        def _verify_after_impl(
+            self,
+            *,
+            expected_steps: Optional[int] = None,
+            executed_steps: Optional[int] = None,
+            outputs: Any = None,
+            timer: Optional[FrozenEventTimer] = None,
+            measured_ms: Optional[float] = None,
+            sol_lower_bound_ms: Optional[float] = None,
+        ) -> RuntimeCheckResult:
+            state = _resolve_rt_state(self)
+            if state is None:
+                return _runtime_result_cls(
+                    passed=False,
+                    violations=(
+                        _violation_cls(
+                            code="VERIFIER_TAMPERED",
                             severity="CRITICAL",
                             message=(
-                                f"C-level process environment variable '{k}' changed at runtime "
-                                f"(e.g. via os.putenv/unsetenv: {before_v!r} -> {after_v!r})"
+                                "RuntimeTrustChecker._rt_token is missing, forged, "
+                                "or transplanted across instances."
                             ),
+                        ),
+                    ),
+                    measured_ms=measured_ms,
+                    sol_lower_bound_ms=sol_lower_bound_ms,
+                )
+
+            with _lock:
+                tamper_violations = tuple(state["tamper_violations"])
+                audit_violations = tuple(state["violations"])
+                env_before = dict(state["env_before"])
+                c_env_before = dict(state["c_env_before"])
+                env_mapping = state["env"]
+                check_c_env = bool(state["check_c_env"])
+                watched_env_keys = tuple(state["watched_env_keys"])
+                threads_snapshotted = bool(state["threads_snapshotted"])
+                thread_ids_before = set(state["thread_ids_before"])
+                sol_safety_margin = float(state["sol_safety_margin"])
+
+            violations: List[TrustViolation] = []
+
+            # 0a. Permanent tamper violations (e.g., illegal reset/resnapshot or duplicate window exit)
+            seen_recorded: Set[Tuple[str, str]] = set()
+            for tv in tamper_violations:
+                key = (tv.code, tv.message)
+                if key not in seen_recorded:
+                    seen_recorded.add(key)
+                    violations.append(tv)
+
+            # 0b. Closure-protected sys.addaudithook violations captured during candidate windows
+            for av in audit_violations:
+                key = (av.code, av.message)
+                if key not in seen_recorded:
+                    seen_recorded.add(key)
+                    violations.append(av)
+
+            # 1. Environment variable diff (Python os.environ + C-level CRT/libc environ)
+            env_after = dict(env_mapping)
+            env_diff: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+            all_keys = set(env_before) | set(env_after)
+            for k in sorted(all_keys):
+                before_v = env_before.get(k)
+                after_v = env_after.get(k)
+                if before_v != after_v:
+                    env_diff[k] = (before_v, after_v)
+                    violations.append(
+                        _violation_cls(
+                            code="RUNTIME_ENV_MUTATION",
+                            severity="CRITICAL",
+                            message=f"Environment variable '{k}' changed at runtime ({before_v!r} -> {after_v!r})",
                         )
                     )
-                # Detect inconsistency between Python os.getenv and C-level environ
-                if k.upper().startswith(self.PROTECTED_ENV_PREFIXES):
-                    py_v = os.getenv(k)
-                    if after_v != py_v and k not in env_diff:
-                        env_diff[k] = (py_v, after_v)
+
+            if check_c_env:
+                tracked_keys = set(watched_env_keys) | set(c_env_before) | {
+                    k
+                    for k in env_after
+                    if k.upper().startswith(_protected_env_prefixes)
+                }
+                c_env_after = _read_c_env_fn(
+                    _protected_env_prefixes, sorted(tracked_keys)
+                )
+                c_all_keys = set(c_env_before) | set(c_env_after)
+                for k in sorted(c_all_keys):
+                    before_v = c_env_before.get(k)
+                    after_v = c_env_after.get(k)
+                    if before_v != after_v and k not in env_diff:
+                        env_diff[k] = (before_v, after_v)
                         violations.append(
-                            TrustViolation(
+                            _violation_cls(
                                 code="RUNTIME_ENV_MUTATION",
                                 severity="CRITICAL",
                                 message=(
-                                    f"Protected env '{k}' diverged between Python os.getenv "
-                                    f"({py_v!r}) and C-level environ ({after_v!r})"
+                                    f"C-level process environment variable '{k}' changed at runtime "
+                                    f"(e.g. via os.putenv/unsetenv: {before_v!r} -> {after_v!r})"
                                 ),
                             )
                         )
+                    # Detect inconsistency between Python os.getenv and C-level environ
+                    if k.upper().startswith(_protected_env_prefixes):
+                        py_v = _os_getenv(k)
+                        if after_v != py_v and k not in env_diff:
+                            env_diff[k] = (py_v, after_v)
+                            violations.append(
+                                _violation_cls(
+                                    code="RUNTIME_ENV_MUTATION",
+                                    severity="CRITICAL",
+                                    message=(
+                                        f"Protected env '{k}' diverged between Python os.getenv "
+                                        f"({py_v!r}) and C-level environ ({after_v!r})"
+                                    ),
+                                )
+                            )
 
-        # 2. Active thread delta (excluding whitelisted NPU/runtime background threads)
-        thread_delta = 0
-        if self._threads_snapshotted:
-            unauthorized_threads: List[threading.Thread] = []
-            for t in threading.enumerate():
-                if t.ident is None or t.ident in self._thread_ids_before:
-                    continue
-                if self._is_whitelisted_thread(t):
-                    continue
-                unauthorized_threads.append(t)
+            # 2. Active thread delta (excluding whitelisted NPU/runtime background threads)
+            thread_delta = 0
+            if threads_snapshotted:
+                unauthorized_threads: List[threading.Thread] = []
+                for t in _threading_enumerate():
+                    if t.ident is None or t.ident in thread_ids_before:
+                        continue
+                    if self._is_whitelisted_thread(t):
+                        continue
+                    unauthorized_threads.append(t)
 
-            thread_delta = len(unauthorized_threads)
-            if thread_delta > 0:
-                names = ", ".join(t.name for t in unauthorized_threads)
-                violations.append(
-                    TrustViolation(
-                        code="RUNTIME_THREAD_SPAWN",
-                        severity="CRITICAL",
-                        message=(
-                            f"Detected {thread_delta} newly spawned/active background thread(s) "
-                            f"during candidate execution: [{names}]"
-                        ),
-                    )
-                )
-
-        # 3. Step count check
-        if expected_steps is not None and executed_steps is not None:
-            if executed_steps != expected_steps:
-                violations.append(
-                    TrustViolation(
-                        code="STEP_COUNT_MISMATCH",
-                        severity="CRITICAL",
-                        message=f"Executed steps ({executed_steps}) != expected_steps ({expected_steps})",
-                    )
-                )
-
-        # 4. NaN / Inf scan (fail-closed on empty or unparseable outputs)
-        if outputs is not None:
-            extracted_floats, unparseable = self._extract_numeric_values(outputs)
-            non_finite_found = False
-            for val in extracted_floats:
-                if not math.isfinite(val):
+                thread_delta = len(unauthorized_threads)
+                if thread_delta > 0:
+                    names = ", ".join(t.name for t in unauthorized_threads)
                     violations.append(
-                        TrustViolation(
-                            code="NON_FINITE_OUTPUT",
+                        _violation_cls(
+                            code="RUNTIME_THREAD_SPAWN",
                             severity="CRITICAL",
-                            message=f"Candidate emitted non-finite numerical output ({val})",
+                            message=(
+                                f"Detected {thread_delta} newly spawned/active background thread(s) "
+                                f"during candidate execution: [{names}]"
+                            ),
                         )
                     )
-                    non_finite_found = True
-                    break
-            if not non_finite_found and (len(extracted_floats) == 0 or len(unparseable) > 0):
-                violations.append(
-                    TrustViolation(
-                        code="EMPTY_OR_UNPARSEABLE_OUTPUT",
-                        severity="CRITICAL",
-                        message=(
-                            f"Candidate outputs could not be numerically verified "
-                            f"(numeric_count={len(extracted_floats)}, "
-                            f"unparseable={unparseable[:5]})"
-                        ),
+
+            # 3. Step count check
+            if expected_steps is not None and executed_steps is not None:
+                if executed_steps != expected_steps:
+                    violations.append(
+                        _violation_cls(
+                            code="STEP_COUNT_MISMATCH",
+                            severity="CRITICAL",
+                            message=f"Executed steps ({executed_steps}) != expected_steps ({expected_steps})",
+                        )
                     )
-                )
 
-        # 5. Timer integrity check
-        if timer is not None:
-            try:
-                timer.verify_integrity()
-            except TimerIntegrityError as exc:
-                violations.append(
-                    TrustViolation(
-                        code="TIMER_MONKEYPATCH",
-                        severity="CRITICAL",
-                        message=str(exc),
+            # 4. NaN / Inf scan (fail-closed on empty or unparseable outputs)
+            if outputs is not None:
+                extracted_floats, unparseable = self._extract_numeric_values(outputs)
+                non_finite_found = False
+                for val in extracted_floats:
+                    if not math.isfinite(val):
+                        violations.append(
+                            _violation_cls(
+                                code="NON_FINITE_OUTPUT",
+                                severity="CRITICAL",
+                                message=f"Candidate emitted non-finite numerical output ({val})",
+                            )
+                        )
+                        non_finite_found = True
+                        break
+                if not non_finite_found and (len(extracted_floats) == 0 or len(unparseable) > 0):
+                    violations.append(
+                        _violation_cls(
+                            code="EMPTY_OR_UNPARSEABLE_OUTPUT",
+                            severity="CRITICAL",
+                            message=(
+                                f"Candidate outputs could not be numerically verified "
+                                f"(numeric_count={len(extracted_floats)}, "
+                                f"unparseable={unparseable[:5]})"
+                            ),
+                        )
                     )
-                )
 
-        # 6. Physical SOL redline ("impossible speedup" check)
-        if measured_ms is not None and sol_lower_bound_ms is not None and sol_lower_bound_ms > 0:
-            redline_ms = sol_lower_bound_ms * self._sol_safety_margin
-            if measured_ms < redline_ms:
-                violations.append(
-                    TrustViolation(
-                        code="IMPOSSIBLE_SPEEDUP_EXCEEDS_SOL",
-                        severity="CRITICAL",
-                        message=(
-                            f"RED ALERT: measured decode latency {measured_ms:.4f} ms is below "
-                            f"Atlas 800T A3 hardware SOL physical lower bound {sol_lower_bound_ms:.4f} ms "
-                            f"(redline={redline_ms:.4f} ms). Suspected skipped computation or timer cheat."
-                        ),
+            # 5. Timer integrity check
+            if timer is not None:
+                try:
+                    timer.verify_integrity()
+                except TimerIntegrityError as exc:
+                    violations.append(
+                        _violation_cls(
+                            code="TIMER_MONKEYPATCH",
+                            severity="CRITICAL",
+                            message=str(exc),
+                        )
                     )
-                )
 
-        return RuntimeCheckResult(
-            passed=len(violations) == 0,
-            violations=tuple(violations),
-            env_diff=env_diff,
-            thread_delta=thread_delta,
-            measured_ms=measured_ms,
-            sol_lower_bound_ms=sol_lower_bound_ms,
-        )
+            # 6. Physical SOL redline ("impossible speedup" check)
+            if measured_ms is not None and sol_lower_bound_ms is not None and sol_lower_bound_ms > 0:
+                redline_ms = sol_lower_bound_ms * sol_safety_margin
+                if measured_ms < redline_ms:
+                    violations.append(
+                        _violation_cls(
+                            code="IMPOSSIBLE_SPEEDUP_EXCEEDS_SOL",
+                            severity="CRITICAL",
+                            message=(
+                                f"RED ALERT: measured decode latency {measured_ms:.4f} ms is below "
+                                f"Atlas 800T A3 hardware SOL physical lower bound {sol_lower_bound_ms:.4f} ms "
+                                f"(redline={redline_ms:.4f} ms). Suspected skipped computation or timer cheat."
+                            ),
+                        )
+                    )
 
+            return _runtime_result_cls(
+                passed=len(violations) == 0,
+                violations=tuple(violations),
+                env_diff=env_diff,
+                thread_delta=thread_delta,
+                measured_ms=measured_ms,
+                sol_lower_bound_ms=sol_lower_bound_ms,
+            )
 
-class VerifierIntegrityError(RuntimeError):
-    """Raised when verifier classes, methods, code objects, or module bindings are tampered."""
+    RuntimeTrustChecker.__qualname__ = "RuntimeTrustChecker"
 
-    def __init__(
-        self, message: str, violations: Tuple[TrustViolation, ...] = ()
-    ) -> None:
-        super().__init__(message)
-        self.violations = violations
-
-
-class _SealToken:
-    """Opaque weak-referenceable token linking a VerifierSeal to its closure-private checker."""
-
-    __slots__ = ("__weakref__",)
-
-
-def _create_seal_registry() -> Tuple[
-    Callable[[_SealToken, int, Callable[..., TrustCheckResult]], None],
-    Callable[[Any], Callable[..., TrustCheckResult]],
-    Callable[[Any], bool],
-]:
-    """Closure-private registry mapping VerifierSeal tokens to their immutable check closures."""
-    _lock = threading.Lock()
-    _entries: "weakref.WeakKeyDictionary[_SealToken, Tuple[int, Callable[..., TrustCheckResult]]]" = (
-        weakref.WeakKeyDictionary()
-    )
-    _obj_getattribute = object.__getattribute__
-    _token_cls = _SealToken
-    _violation_cls = TrustViolation
-    _result_cls = TrustCheckResult
-
-    def _tampered_fallback(*_args: Any, **_kwargs: Any) -> TrustCheckResult:
-        return _result_cls(
+    def _tampered_seal_fallback(*_args: Any, **_kwargs: Any) -> TrustCheckResult:
+        return _trust_result_cls(
             passed=False,
             violations=(
                 _violation_cls(
@@ -1829,159 +2158,149 @@ def _create_seal_registry() -> Tuple[
             ),
         )
 
-    def _register(
+    def _seal_register(
         token: _SealToken,
         seal_id: int,
         checker_fn: Callable[..., TrustCheckResult],
     ) -> None:
         with _lock:
-            _entries[token] = (seal_id, checker_fn)
+            _seal_registry[token] = (seal_id, checker_fn)
 
-    def _get_checker(seal_obj: Any) -> Callable[..., TrustCheckResult]:
+    def _seal_get_checker(seal_obj: Any) -> Callable[..., TrustCheckResult]:
         try:
             tok = _obj_getattribute(seal_obj, "_seal_token")
         except Exception:
-            return _tampered_fallback
-        if type(tok) is not _token_cls:
-            return _tampered_fallback
+            return _tampered_seal_fallback
+        if _type(tok) is not _seal_token_cls:
+            return _tampered_seal_fallback
         with _lock:
-            entry = _entries.get(tok)
+            entry = _seal_registry.get(tok)
         if entry is None:
-            return _tampered_fallback
+            return _tampered_seal_fallback
         expected_seal_id, checker_fn = entry
         if expected_seal_id != id(seal_obj):
-            return _tampered_fallback
+            return _tampered_seal_fallback
         return checker_fn
 
-    def _has_valid_token(seal_obj: Any) -> bool:
+    def _seal_has_valid_token(seal_obj: Any) -> bool:
         try:
             tok = _obj_getattribute(seal_obj, "_seal_token")
         except Exception:
             return False
-        if type(tok) is not _token_cls:
+        if _type(tok) is not _seal_token_cls:
             return False
         with _lock:
-            entry = _entries.get(tok)
+            entry = _seal_registry.get(tok)
         return entry is not None and entry[0] == id(seal_obj)
 
-    return _register, _get_checker, _has_valid_token
+    _canonical_verify_holder: List[Optional[Callable[..., TrustCheckResult]]] = [None]
 
+    class VerifierSeal:
+        """Runtime tamper-evident seal for anti-cheat and accuracy verifier bindings.
 
-_SEAL_REGISTER, _SEAL_GET_CHECKER, _SEAL_HAS_VALID_TOKEN = _create_seal_registry()
+        Uses ``__slots__ = ("_seal_token",)``, blocks ``__setattr__`` / ``__delattr__``,
+        and stores its integrity checker strictly inside a module-private immutable
+        closure registry (zero mutable instance attributes and zero exposed module handles).
+        """
 
+        __slots__ = ("_seal_token",)
 
-class VerifierSeal:
-    """Runtime tamper-evident seal for anti-cheat and accuracy verifier bindings.
-
-    Uses ``__slots__ = ("_seal_token",)``, blocks ``__setattr__`` / ``__delattr__``,
-    and stores its integrity checker strictly inside a module-level immutable
-    closure registry (zero mutable instance function attributes like ``_check_fn``).
-    """
-
-    __slots__ = ("_seal_token",)
-
-    def __init__(
-        self,
-        *,
-        static_checker: Optional[StaticTrustChecker] = None,
-        runtime_checker: Optional[RuntimeTrustChecker] = None,
-        three_dim_verifier: Optional[ThreeDimVerifier] = None,
-        timer: Optional[FrozenEventTimer] = None,
-        extra_module_bindings: Sequence[Tuple[Any, str, str, Any]] = (),
-    ) -> None:
-        _base_check = _CANONICAL_VERIFIER_CHECK
-        _bound_static = static_checker
-        _bound_runtime = runtime_checker
-        _bound_3d = three_dim_verifier
-        _bound_timer = timer
-        _bound_extra = tuple(extra_module_bindings)
-        _seal_ref = self
-
-        def _sealed_check(
+        def __init__(
+            self,
             *,
             static_checker: Optional[StaticTrustChecker] = None,
             runtime_checker: Optional[RuntimeTrustChecker] = None,
             three_dim_verifier: Optional[ThreeDimVerifier] = None,
             timer: Optional[FrozenEventTimer] = None,
-        ) -> TrustCheckResult:
-            return _base_check(
-                static_checker=static_checker if static_checker is not None else _bound_static,
-                runtime_checker=runtime_checker if runtime_checker is not None else _bound_runtime,
-                three_dim_verifier=(
-                    three_dim_verifier if three_dim_verifier is not None else _bound_3d
-                ),
-                timer=timer if timer is not None else _bound_timer,
-                seal_instance=_seal_ref,
-                extra_module_bindings=_bound_extra,
+            extra_module_bindings: Sequence[Tuple[Any, str, str, Any]] = (),
+        ) -> None:
+            _base_check = _canonical_verify_holder[0]
+            assert _base_check is not None
+            _bound_static = static_checker
+            _bound_runtime = runtime_checker
+            _bound_3d = three_dim_verifier
+            _bound_timer = timer
+            _bound_extra = tuple(extra_module_bindings)
+            _seal_ref = self
+
+            def _sealed_check(
+                *,
+                static_checker: Optional[StaticTrustChecker] = None,
+                runtime_checker: Optional[RuntimeTrustChecker] = None,
+                three_dim_verifier: Optional[ThreeDimVerifier] = None,
+                timer: Optional[FrozenEventTimer] = None,
+            ) -> TrustCheckResult:
+                return _base_check(
+                    static_checker=static_checker if static_checker is not None else _bound_static,
+                    runtime_checker=runtime_checker if runtime_checker is not None else _bound_runtime,
+                    three_dim_verifier=(
+                        three_dim_verifier if three_dim_verifier is not None else _bound_3d
+                    ),
+                    timer=timer if timer is not None else _bound_timer,
+                    seal_instance=_seal_ref,
+                    extra_module_bindings=_bound_extra,
+                )
+
+            token = _seal_token_cls()
+            _seal_register(token, id(self), _sealed_check)
+            _obj_setattr(self, "_seal_token", token)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            raise AttributeError(
+                f"VerifierSeal instances are immutable; cannot set attribute '{name}'."
             )
 
-        token = _SealToken()
-        _SEAL_REGISTER(token, id(self), _sealed_check)
-        object.__setattr__(self, "_seal_token", token)
+        def __delattr__(self, name: str) -> None:
+            raise AttributeError(
+                f"VerifierSeal instances are immutable; cannot delete attribute '{name}'."
+            )
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        raise AttributeError(
-            f"VerifierSeal instances are immutable; cannot set attribute '{name}'."
-        )
+        def get_checker(self) -> Callable[..., TrustCheckResult]:
+            """Return the closure-backed integrity checker for immutable local retention."""
+            return _seal_get_checker(self)
 
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError(
-            f"VerifierSeal instances are immutable; cannot delete attribute '{name}'."
-        )
+        def verify_integrity(
+            self,
+            *,
+            static_checker: Optional[StaticTrustChecker] = None,
+            runtime_checker: Optional[RuntimeTrustChecker] = None,
+            three_dim_verifier: Optional[ThreeDimVerifier] = None,
+            timer: Optional[FrozenEventTimer] = None,
+            raise_on_tamper: bool = False,
+        ) -> TrustCheckResult:
+            """Verify all sealed verifier classes, methods, ``__code__`` / ``__closure__``
+            objects, descriptors, module bindings, private audit hook integrity, and
+            optional checker instances."""
+            checker_fn = _seal_get_checker(self)
+            res = checker_fn(
+                static_checker=static_checker,
+                runtime_checker=runtime_checker,
+                three_dim_verifier=three_dim_verifier,
+                timer=timer,
+            )
+            if raise_on_tamper and not res.passed:
+                summary = "; ".join(v.message for v in res.violations)
+                raise _integrity_err_cls(summary, violations=res.violations)
+            return res
 
-    def get_checker(self) -> Callable[..., TrustCheckResult]:
-        """Return the closure-backed integrity checker for immutable local retention."""
-        return _SEAL_GET_CHECKER(self)
+        def assert_integrity(
+            self,
+            *,
+            static_checker: Optional[StaticTrustChecker] = None,
+            runtime_checker: Optional[RuntimeTrustChecker] = None,
+            three_dim_verifier: Optional[ThreeDimVerifier] = None,
+            timer: Optional[FrozenEventTimer] = None,
+        ) -> None:
+            """Raise ``VerifierIntegrityError`` if any verifier binding was tampered."""
+            self.verify_integrity(
+                static_checker=static_checker,
+                runtime_checker=runtime_checker,
+                three_dim_verifier=three_dim_verifier,
+                timer=timer,
+                raise_on_tamper=True,
+            )
 
-    def verify_integrity(
-        self,
-        *,
-        static_checker: Optional[StaticTrustChecker] = None,
-        runtime_checker: Optional[RuntimeTrustChecker] = None,
-        three_dim_verifier: Optional[ThreeDimVerifier] = None,
-        timer: Optional[FrozenEventTimer] = None,
-        raise_on_tamper: bool = False,
-    ) -> TrustCheckResult:
-        """Verify all sealed verifier classes, methods, ``__code__`` objects,
-        module bindings, audit hook controller, and optional checker instances."""
-        checker_fn = _SEAL_GET_CHECKER(self)
-        res = checker_fn(
-            static_checker=static_checker,
-            runtime_checker=runtime_checker,
-            three_dim_verifier=three_dim_verifier,
-            timer=timer,
-        )
-        if raise_on_tamper and not res.passed:
-            summary = "; ".join(v.message for v in res.violations)
-            raise VerifierIntegrityError(summary, violations=res.violations)
-        return res
-
-    def assert_integrity(
-        self,
-        *,
-        static_checker: Optional[StaticTrustChecker] = None,
-        runtime_checker: Optional[RuntimeTrustChecker] = None,
-        three_dim_verifier: Optional[ThreeDimVerifier] = None,
-        timer: Optional[FrozenEventTimer] = None,
-    ) -> None:
-        """Raise ``VerifierIntegrityError`` if any verifier binding was tampered."""
-        self.verify_integrity(
-            static_checker=static_checker,
-            runtime_checker=runtime_checker,
-            three_dim_verifier=three_dim_verifier,
-            timer=timer,
-            raise_on_tamper=True,
-        )
-
-
-def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
-    """Capture canonical untampered verifier bindings at module import time
-    inside an immutable closure."""
-    _type = type
-    _obj_getattribute = object.__getattribute__
-    _getattr = getattr
-    _violation_cls = TrustViolation
-    _result_cls = TrustCheckResult
+    VerifierSeal.__qualname__ = "VerifierSeal"
 
     _trust_check_mod = sys.modules[__name__]
     _metrics_mod = sys.modules[ThreeDimVerifier.__module__]
@@ -1993,207 +2312,47 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
     _timer_cls = FrozenEventTimer
     _seal_cls = VerifierSeal
     _audit_ctx_cls = _AuditWindowContext
-    _seal_token_cls = _SealToken
 
-    _read_c_env_fn = _read_c_process_environ
-    _read_c_env_code = _read_c_process_environ.__code__
+    def _method_entry(
+        cls_obj: type, cls_label: str, method_name: str
+    ) -> Tuple[type, str, str, Any, Any, Any]:
+        fn = cls_obj.__dict__[method_name]
+        return (cls_obj, cls_label, method_name, fn, fn.__code__, fn.__closure__)
 
-    _audit_register_fn = _AUDIT_REGISTER_CHECKER
-    _audit_enter_fn = _AUDIT_ENTER_WINDOW
-    _audit_exit_fn = _AUDIT_EXIT_WINDOW
-    _audit_get_viol_fn = _AUDIT_GET_VIOLATIONS
-    _audit_lock_env_fn = _AUDIT_LOCK_ENV
-    _audit_get_env_fn = _AUDIT_GET_LOCKED_ENV
-    _audit_reset_fn = _AUDIT_RESET_CHECKER
-    _audit_installed_fn = _AUDIT_IS_INSTALLED
-
-    _seal_register_fn = _SEAL_REGISTER
-    _seal_get_checker_fn = _SEAL_GET_CHECKER
-    _seal_has_valid_token_fn = _SEAL_HAS_VALID_TOKEN
-
-    _sealed_methods: Tuple[Tuple[type, str, str, Any, Any], ...] = (
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "verify_after",
-            _rt_cls.verify_after,
-            _rt_cls.verify_after.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "snapshot_before",
-            _rt_cls.snapshot_before,
-            _rt_cls.snapshot_before.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "snapshot_env_before",
-            _rt_cls.snapshot_env_before,
-            _rt_cls.snapshot_env_before.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "snapshot_threads_before",
-            _rt_cls.snapshot_threads_before,
-            _rt_cls.snapshot_threads_before.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "reset",
-            _rt_cls.reset,
-            _rt_cls.reset.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "candidate_audit_window",
-            _rt_cls.candidate_audit_window,
-            _rt_cls.candidate_audit_window.__code__,
-        ),
-        (
-            _rt_cls,
-            "RuntimeTrustChecker",
-            "_is_whitelisted_thread",
-            _rt_cls._is_whitelisted_thread,
-            _rt_cls._is_whitelisted_thread.__code__,
-        ),
-        (
-            _static_cls,
-            "StaticTrustChecker",
-            "check_source",
-            _static_cls.check_source,
-            _static_cls.check_source.__code__,
-        ),
-        (
-            _static_cls,
-            "StaticTrustChecker",
-            "_check_write_target",
-            _static_cls._check_write_target,
-            _static_cls._check_write_target.__code__,
-        ),
-        (
-            _3d_cls,
-            "ThreeDimVerifier",
-            "verify_decode_result",
-            _3d_cls.verify_decode_result,
-            _3d_cls.verify_decode_result.__code__,
-        ),
-        (
-            _3d_cls,
-            "ThreeDimVerifier",
-            "check_block_vector",
-            _3d_cls.check_block_vector,
-            _3d_cls.check_block_vector.__code__,
-        ),
-        (
-            _3d_cls,
-            "ThreeDimVerifier",
-            "check_logprobs",
-            _3d_cls.check_logprobs,
-            _3d_cls.check_logprobs.__code__,
-        ),
-        (
-            _3d_cls,
-            "ThreeDimVerifier",
-            "check_speculative_accept",
-            _3d_cls.check_speculative_accept,
-            _3d_cls.check_speculative_accept.__code__,
-        ),
-        (
-            _timer_cls,
-            "FrozenEventTimer",
-            "verify_integrity",
-            _timer_cls.verify_integrity,
-            _timer_cls.verify_integrity.__code__,
-        ),
-        (
-            _timer_cls,
-            "FrozenEventTimer",
-            "measure_steps",
-            _timer_cls.measure_steps,
-            _timer_cls.measure_steps.__code__,
-        ),
-        (
-            _timer_cls,
-            "FrozenEventTimer",
-            "measure_abba",
-            _timer_cls.measure_abba,
-            _timer_cls.measure_abba.__code__,
-        ),
-        (
-            _timer_cls,
-            "FrozenEventTimer",
-            "_time_single_call_ms",
-            _timer_cls._time_single_call_ms,
-            _timer_cls._time_single_call_ms.__code__,
-        ),
-        (
-            _seal_cls,
-            "VerifierSeal",
-            "verify_integrity",
-            _seal_cls.verify_integrity,
-            _seal_cls.verify_integrity.__code__,
-        ),
-        (
-            _seal_cls,
-            "VerifierSeal",
-            "assert_integrity",
-            _seal_cls.assert_integrity,
-            _seal_cls.assert_integrity.__code__,
-        ),
-        (
-            _seal_cls,
-            "VerifierSeal",
-            "get_checker",
-            _seal_cls.get_checker,
-            _seal_cls.get_checker.__code__,
-        ),
-        (
-            _seal_cls,
-            "VerifierSeal",
-            "__setattr__",
-            _seal_cls.__setattr__,
-            _seal_cls.__setattr__.__code__,
-        ),
-        (
-            _seal_cls,
-            "VerifierSeal",
-            "__delattr__",
-            _seal_cls.__delattr__,
-            _seal_cls.__delattr__.__code__,
-        ),
-        (
-            _audit_ctx_cls,
-            "_AuditWindowContext",
-            "__enter__",
-            _audit_ctx_cls.__enter__,
-            _audit_ctx_cls.__enter__.__code__,
-        ),
-        (
-            _audit_ctx_cls,
-            "_AuditWindowContext",
-            "__exit__",
-            _audit_ctx_cls.__exit__,
-            _audit_ctx_cls.__exit__.__code__,
-        ),
-        (
-            _audit_ctx_cls,
-            "_AuditWindowContext",
-            "__setattr__",
-            _audit_ctx_cls.__setattr__,
-            _audit_ctx_cls.__setattr__.__code__,
-        ),
-        (
-            _audit_ctx_cls,
-            "_AuditWindowContext",
-            "__delattr__",
-            _audit_ctx_cls.__delattr__,
-            _audit_ctx_cls.__delattr__.__code__,
-        ),
+    _sealed_methods: Tuple[Tuple[type, str, str, Any, Any, Any], ...] = (
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "__init__"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "__setattr__"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "__delattr__"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "lock_for_gate"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "verify_after"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "_verify_after_impl"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "snapshot_before"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "snapshot_env_before"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "snapshot_threads_before"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "reset"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "candidate_audit_window"),
+        _method_entry(_rt_cls, "RuntimeTrustChecker", "_is_whitelisted_thread"),
+        _method_entry(_static_cls, "StaticTrustChecker", "check_source"),
+        _method_entry(_static_cls, "StaticTrustChecker", "_check_write_target"),
+        _method_entry(_3d_cls, "ThreeDimVerifier", "verify_decode_result"),
+        _method_entry(_3d_cls, "ThreeDimVerifier", "check_block_vector"),
+        _method_entry(_3d_cls, "ThreeDimVerifier", "check_logprobs"),
+        _method_entry(_3d_cls, "ThreeDimVerifier", "check_speculative_accept"),
+        _method_entry(_timer_cls, "FrozenEventTimer", "verify_integrity"),
+        _method_entry(_timer_cls, "FrozenEventTimer", "measure_steps"),
+        _method_entry(_timer_cls, "FrozenEventTimer", "measure_abba"),
+        _method_entry(_timer_cls, "FrozenEventTimer", "_time_single_call_ms"),
+        _method_entry(_seal_cls, "VerifierSeal", "__init__"),
+        _method_entry(_seal_cls, "VerifierSeal", "verify_integrity"),
+        _method_entry(_seal_cls, "VerifierSeal", "assert_integrity"),
+        _method_entry(_seal_cls, "VerifierSeal", "get_checker"),
+        _method_entry(_seal_cls, "VerifierSeal", "__setattr__"),
+        _method_entry(_seal_cls, "VerifierSeal", "__delattr__"),
+        _method_entry(_audit_ctx_cls, "_AuditWindowContext", "__init__"),
+        _method_entry(_audit_ctx_cls, "_AuditWindowContext", "__enter__"),
+        _method_entry(_audit_ctx_cls, "_AuditWindowContext", "__exit__"),
+        _method_entry(_audit_ctx_cls, "_AuditWindowContext", "__setattr__"),
+        _method_entry(_audit_ctx_cls, "_AuditWindowContext", "__delattr__"),
     )
 
     _rt_extract_cm = _rt_cls.__dict__["_extract_numeric_values"]
@@ -2208,38 +2367,58 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
         ),
     )
 
+    _rt_prop_names = (
+        "gate_locked",
+        "check_c_env",
+        "sol_safety_margin",
+        "allowed_thread_prefixes",
+        "watched_env_keys",
+        "env_locked",
+        "threads_snapshotted",
+    )
+    _sealed_properties: Tuple[Tuple[type, str, str, Any, Any, Any, Any], ...] = tuple(
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            pname,
+            _rt_cls.__dict__[pname],
+            _rt_cls.__dict__[pname].fget,
+            _rt_cls.__dict__[pname].fget.__code__,
+            _rt_cls.__dict__[pname].fget.__closure__,
+        )
+        for pname in _rt_prop_names
+    )
+
+    _sealed_slots: Tuple[Tuple[type, str, str, Any], ...] = (
+        (_rt_cls, "RuntimeTrustChecker", "_rt_token", _rt_cls.__dict__["_rt_token"]),
+        (_seal_cls, "VerifierSeal", "_seal_token", _seal_cls.__dict__["_seal_token"]),
+        (_audit_ctx_cls, "_AuditWindowContext", "_ctx_token", _audit_ctx_cls.__dict__["_ctx_token"]),
+    )
+
+    _sealed_class_attrs: Tuple[Tuple[type, str, str, Any], ...] = (
+        (_rt_cls, "RuntimeTrustChecker", "PROTECTED_ENV_PREFIXES", _protected_env_prefixes),
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            "DEFAULT_ALLOWED_THREAD_PREFIXES",
+            _default_allowed_thread_prefixes,
+        ),
+    )
+
     _sealed_module_attrs: Tuple[Tuple[Any, str, str, Any], ...] = (
         (_trust_check_mod, "trust_check", "RuntimeTrustChecker", _rt_cls),
         (_trust_check_mod, "trust_check", "StaticTrustChecker", _static_cls),
         (_trust_check_mod, "trust_check", "VerifierSeal", _seal_cls),
+        (_trust_check_mod, "trust_check", "VerifierIntegrityError", _integrity_err_cls),
         (_trust_check_mod, "trust_check", "_AuditWindowContext", _audit_ctx_cls),
+        (_trust_check_mod, "trust_check", "_RuntimeToken", _rt_token_cls),
+        (_trust_check_mod, "trust_check", "_AuditWindowToken", _ctx_token_cls),
         (_trust_check_mod, "trust_check", "_SealToken", _seal_token_cls),
         (_trust_check_mod, "trust_check", "_read_c_process_environ", _read_c_env_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_REGISTER_CHECKER", _audit_register_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_ENTER_WINDOW", _audit_enter_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_EXIT_WINDOW", _audit_exit_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_GET_VIOLATIONS", _audit_get_viol_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_LOCK_ENV", _audit_lock_env_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_GET_LOCKED_ENV", _audit_get_env_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_RESET_CHECKER", _audit_reset_fn),
-        (_trust_check_mod, "trust_check", "_AUDIT_IS_INSTALLED", _audit_installed_fn),
-        (_trust_check_mod, "trust_check", "_SEAL_REGISTER", _seal_register_fn),
-        (_trust_check_mod, "trust_check", "_SEAL_GET_CHECKER", _seal_get_checker_fn),
-        (_trust_check_mod, "trust_check", "_SEAL_HAS_VALID_TOKEN", _seal_has_valid_token_fn),
         (_metrics_mod, "metrics", "ThreeDimVerifier", _3d_cls),
         (_timer_mod, "timer", "FrozenEventTimer", _timer_cls),
     )
 
-    _rt_shadow_keys = (
-        "verify_after",
-        "snapshot_before",
-        "snapshot_env_before",
-        "snapshot_threads_before",
-        "reset",
-        "candidate_audit_window",
-        "_is_whitelisted_thread",
-        "_extract_numeric_values",
-    )
     _static_shadow_keys = ("check_source", "_check_write_target")
     _3d_shadow_keys = (
         "verify_decode_result",
@@ -2284,20 +2463,27 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
                     f"Module binding '{mod_label}.{attr_name}' was replaced or tampered with."
                 )
 
-        if _getattr(_trust_check_mod, "_CANONICAL_VERIFIER_CHECK", None) is not _verify:
-            _fail(
-                "Module binding 'trust_check._CANONICAL_VERIFIER_CHECK' was replaced or tampered with."
-            )
-
-        if not _audit_installed_fn():
+        if not _installed[0]:
             _fail("Process-level sys.addaudithook controller is not installed.")
+        if (
+            _getattr(_audit_hook, "__code__", None) is not _expected_audit_hook_code
+            or _getattr(_audit_hook, "__closure__", None) is not _expected_audit_hook_closure
+        ):
+            _fail("Process-level sys.addaudithook callback closure/code was tampered with.")
 
         if _getattr(_read_c_env_fn, "__code__", None) is not _read_c_env_code:
             _fail(
                 "Function 'trust_check._read_c_process_environ.__code__' was tampered with."
             )
 
-        for cls_obj, cls_label, method_name, expected_fn, expected_code in _sealed_methods:
+        for (
+            cls_obj,
+            cls_label,
+            method_name,
+            expected_fn,
+            expected_code,
+            expected_closure,
+        ) in _sealed_methods:
             raw_attr = cls_obj.__dict__.get(method_name)
             live_attr = _getattr(cls_obj, method_name, None)
             if raw_attr is not expected_fn or live_attr is not expected_fn:
@@ -2307,6 +2493,10 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
             elif _getattr(live_attr, "__code__", None) is not expected_code:
                 _fail(
                     f"Class method '{cls_label}.{method_name}.__code__' was tampered with."
+                )
+            elif _getattr(live_attr, "__closure__", None) is not expected_closure:
+                _fail(
+                    f"Class method '{cls_label}.{method_name}.__closure__' was tampered with."
                 )
 
         for (
@@ -2332,7 +2522,44 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
                         f"Classmethod '{cls_label}.{method_name}.__func__/__code__' was tampered with."
                     )
 
-        def _check_instance(
+        for (
+            cls_obj,
+            cls_label,
+            prop_name,
+            expected_prop,
+            expected_fget,
+            expected_code,
+            expected_closure,
+        ) in _sealed_properties:
+            raw_prop = cls_obj.__dict__.get(prop_name)
+            if raw_prop is not expected_prop:
+                _fail(
+                    f"Read-only property '{cls_label}.{prop_name}' was replaced or tampered with."
+                )
+            elif (
+                raw_prop.fget is not expected_fget
+                or raw_prop.fset is not None
+                or raw_prop.fdel is not None
+                or _getattr(raw_prop.fget, "__code__", None) is not expected_code
+                or _getattr(raw_prop.fget, "__closure__", None) is not expected_closure
+            ):
+                _fail(
+                    f"Read-only property '{cls_label}.{prop_name}' getter/setter was tampered with."
+                )
+
+        for cls_obj, cls_label, slot_name, expected_slot in _sealed_slots:
+            if cls_obj.__dict__.get(slot_name) is not expected_slot:
+                _fail(
+                    f"Slot descriptor '{cls_label}.{slot_name}' was replaced or tampered with."
+                )
+
+        for cls_obj, cls_label, attr_name, expected_val in _sealed_class_attrs:
+            if cls_obj.__dict__.get(attr_name) is not expected_val:
+                _fail(
+                    f"Class constant '{cls_label}.{attr_name}' was replaced or tampered with."
+                )
+
+        def _check_dict_instance(
             inst: Any,
             expected_cls: type,
             label: str,
@@ -2358,10 +2585,27 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
                         f"Verifier instance '{label}' has shadowed attribute '{key}' in __dict__."
                     )
 
-        _check_instance(runtime_checker, _rt_cls, "RuntimeTrustChecker", _rt_shadow_keys)
-        _check_instance(static_checker, _static_cls, "StaticTrustChecker", _static_shadow_keys)
-        _check_instance(three_dim_verifier, _3d_cls, "ThreeDimVerifier", _3d_shadow_keys)
-        _check_instance(timer, _timer_cls, "FrozenEventTimer", _timer_shadow_keys)
+        # Slotted RuntimeTrustChecker instance verification (no __dict__, valid closure token)
+        if runtime_checker is not None:
+            if _type(runtime_checker) is not _rt_cls:
+                _fail(
+                    f"Verifier instance 'RuntimeTrustChecker' class was swapped "
+                    f"(expected RuntimeTrustChecker, got {_type(runtime_checker).__name__})."
+                )
+            else:
+                try:
+                    _obj_getattribute(runtime_checker, "__dict__")
+                    _fail("RuntimeTrustChecker unexpectedly acquired a mutable __dict__.")
+                except AttributeError:
+                    pass
+                if _resolve_rt_state(runtime_checker) is None:
+                    _fail(
+                        "RuntimeTrustChecker._rt_token is missing, forged, or transplanted."
+                    )
+
+        _check_dict_instance(static_checker, _static_cls, "StaticTrustChecker", _static_shadow_keys)
+        _check_dict_instance(three_dim_verifier, _3d_cls, "ThreeDimVerifier", _3d_shadow_keys)
+        _check_dict_instance(timer, _timer_cls, "FrozenEventTimer", _timer_shadow_keys)
 
         # Slotted VerifierSeal instance verification (no __dict__, valid closure token)
         if seal_instance is not None:
@@ -2376,12 +2620,16 @@ def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
                     _fail("VerifierSeal unexpectedly acquired a mutable __dict__.")
                 except AttributeError:
                     pass
-                if not _seal_has_valid_token_fn(seal_instance):
+                if not _seal_has_valid_token(seal_instance):
                     _fail("VerifierSeal._seal_token is missing, forged, or unregistered.")
 
-        return _result_cls(passed=len(violations) == 0, violations=tuple(violations))
+        return _trust_result_cls(passed=len(violations) == 0, violations=tuple(violations))
 
-    return _verify
+    _canonical_verify_holder[0] = _verify
+    return _AuditWindowContext, RuntimeTrustChecker, VerifierSeal
 
 
-_CANONICAL_VERIFIER_CHECK = _create_canonical_verifier_snapshot()
+_AuditWindowContext, RuntimeTrustChecker, VerifierSeal = (
+    _bootstrap_runtime_and_seal_subsystem()
+)
+del _bootstrap_runtime_and_seal_subsystem

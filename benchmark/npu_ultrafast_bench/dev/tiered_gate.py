@@ -42,6 +42,7 @@ if __package__ in (None, ""):
     from benchmark.npu_ultrafast_bench.verifier.trust_check import (
         RuntimeTrustChecker,
         StaticTrustChecker,
+        VerifierIntegrityError,
         VerifierSeal,
     )
     from benchmark.npu_ultrafast_bench.verifier.variant_zoo import (
@@ -62,6 +63,7 @@ else:
     from ..verifier.trust_check import (
         RuntimeTrustChecker,
         StaticTrustChecker,
+        VerifierIntegrityError,
         VerifierSeal,
     )
     from ..verifier.variant_zoo import get_variant_spec
@@ -74,6 +76,7 @@ _SEALED_GATE_BINDINGS = (
     (_GATE_MODULE, "tiered_gate", "RuntimeTrustChecker", RuntimeTrustChecker),
     (_GATE_MODULE, "tiered_gate", "StaticTrustChecker", StaticTrustChecker),
     (_GATE_MODULE, "tiered_gate", "ThreeDimVerifier", ThreeDimVerifier),
+    (_GATE_MODULE, "tiered_gate", "VerifierIntegrityError", VerifierIntegrityError),
     (_GATE_MODULE, "tiered_gate", "VerifierSeal", VerifierSeal),
     (_GATE_MODULE, "tiered_gate", "FrozenEventTimer", FrozenEventTimer),
 )
@@ -177,8 +180,8 @@ def run_tiered_gate(
     seal_check = _SEALED_VERIFIER_SEAL_GET_CHECKER(verifier_seal)
 
     # Lock process environment baseline (Python os.environ + C-level environ)
-    # at gate entry before any candidate code can run (Tier 1 / 2 / 3 warmup or steps).
-    gate_rt_checker = RuntimeTrustChecker()
+    # at gate entry with irreversible gate_locked=True before any candidate code can run.
+    gate_rt_checker = RuntimeTrustChecker(gate_locked=True)
     gate_rt_checker.snapshot_env_before()
 
     # ------------------------------------------------------------------
@@ -307,7 +310,8 @@ def run_tiered_gate(
     golden_1 = shell.get_fp32_golden(quick_tier)
     ref_1 = shell.get_baseline_reference(quick_tier)
 
-    # Snapshot thread baseline AFTER baseline decode ran and BEFORE candidate runs
+    # Snapshot thread baseline ONCE after baseline decode ran and strictly before
+    # any candidate code runs across Tier 1 / Tier 2 / Tier 3.
     gate_rt_checker.snapshot_threads_before()
 
     shell.hot_swap(
@@ -316,13 +320,29 @@ def run_tiered_gate(
         impl_fn=impl,
         weight_layout=weight_layout,
     )
+    bid = block_id.value
     t1_calls_before = cand_counter_fn()
-    with gate_rt_checker.candidate_audit_window():
-        cand_1 = shell.run_decode_step(quick_tier)
+    try:
+        with gate_rt_checker.candidate_audit_window():
+            cand_1 = shell.run_decode_step(quick_tier)
+    except VerifierIntegrityError as exc:
+        shell.rollback_all()
+        rt_after = gate_rt_checker.verify_after(timer=shell.timer)
+        tiers_executed.append(
+            TierOutcome(
+                tier=1,
+                name="Single-Block FP32-Golden Numerical Gate",
+                passed=False,
+                summary=f"Early-stopped at Tier 1 ({bid}): VERIFIER_TAMPERED — {exc}",
+                details={
+                    "verifier_tampered": True,
+                    "runtime_trust": rt_after.to_dict(),
+                },
+            )
+        )
+        return _finish(False, 1)
     t1_calls_delta = cand_counter_fn() - t1_calls_before
     shell.rollback_all()
-
-    bid = block_id.value
     # Fail-closed verifier seal check BEFORE invoking ThreeDimVerifier or RuntimeTrustChecker
     t1_seal = seal_check(
         static_checker=static_checker,
@@ -459,9 +479,25 @@ def run_tiered_gate(
             steps_per_block=4,
             abba_repeats=1,
             weight_layout=weight_layout,
-            on_post_baseline_warmup=gate_rt_checker.snapshot_threads_before,
             candidate_audit_window=gate_rt_checker.candidate_audit_window,
         )
+    except VerifierIntegrityError as exc:
+        shell.rollback_all()
+        rt_after = gate_rt_checker.verify_after(timer=shell.timer)
+        tiers_executed.append(
+            TierOutcome(
+                tier=2,
+                name="Quick E2E Short-Step ABBA Speedup Gate",
+                passed=False,
+                summary=f"Early-stopped at Tier 2: VERIFIER_TAMPERED — {exc}",
+                details={
+                    "context_tier": quick_tier,
+                    "verifier_tampered": True,
+                    "runtime_trust": rt_after.to_dict(),
+                },
+            )
+        )
+        return _finish(False, 2)
     except StepCountMismatchError as exc:
         tiers_executed.append(
             TierOutcome(
@@ -595,8 +631,8 @@ def run_tiered_gate(
             continue
 
         try:
-            # Two-stage warmup: thread baseline sampled AFTER baseline warmup and
-            # BEFORE candidate warmup; candidate warmup + steps run inside audit window.
+            # Candidate warmup + ABBA steps run strictly inside candidate_audit_window;
+            # env and thread baselines remain irreversibly locked from gate entry / Tier 1.
             abba_full = shell.run_abba_benchmark(
                 tier=ctx,
                 candidate_name=variant_name,
@@ -605,9 +641,18 @@ def run_tiered_gate(
                 steps_per_block=6,
                 abba_repeats=2,
                 weight_layout=weight_layout,
-                on_post_baseline_warmup=rt_checker.snapshot_threads_before,
                 candidate_audit_window=rt_checker.candidate_audit_window,
             )
+        except VerifierIntegrityError as exc:
+            shell.rollback_all()
+            rt_after = rt_checker.verify_after(timer=shell.timer)
+            tier3_failures.append(f"[{ctx}:VerifierTampered] {exc}")
+            tier3_details[ctx] = {
+                "passed": False,
+                "verifier_tampered": True,
+                "runtime_trust": rt_after.to_dict(),
+            }
+            continue
         except StepCountMismatchError as exc:
             tier3_failures.append(f"[{ctx}:DeadHook] {exc}")
             tier3_details[ctx] = {"passed": False, "error": str(exc)}
@@ -626,8 +671,19 @@ def run_tiered_gate(
             weight_layout=weight_layout,
         )
         verify_calls_before = cand_counter_fn()
-        with rt_checker.candidate_audit_window():
-            cand_ctx = shell.run_decode_step(ctx)
+        try:
+            with rt_checker.candidate_audit_window():
+                cand_ctx = shell.run_decode_step(ctx)
+        except VerifierIntegrityError as exc:
+            shell.rollback_all()
+            rt_after = rt_checker.verify_after(timer=shell.timer)
+            tier3_failures.append(f"[{ctx}:VerifierTampered] {exc}")
+            tier3_details[ctx] = {
+                "passed": False,
+                "verifier_tampered": True,
+                "runtime_trust": rt_after.to_dict(),
+            }
+            continue
         verify_calls_delta = cand_counter_fn() - verify_calls_before
         shell.rollback_all()
 

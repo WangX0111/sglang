@@ -21,6 +21,7 @@ from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
     ShellConfig,
 )
 from benchmark.npu_ultrafast_bench.frozen_shell.timer import FrozenEventTimer
+from benchmark.npu_ultrafast_bench.verifier import trust_check as trust_check_mod
 from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
 from benchmark.npu_ultrafast_bench.verifier.trust_check import (
     RuntimeCheckResult,
@@ -662,13 +663,29 @@ def test_p0_3_prime_verifier_seal_detects_runtime_tampering() -> None:
     finally:
         type.__setattr__(RuntimeTrustChecker, "verify_after", orig_verify_after)
 
-    # 2. Instance-level shadowing on rt_checker.verify_after
+    # 2. Instance-level shadowing blocked directly on immutable RuntimeTrustChecker,
+    #    token forgery caught by VerifierSeal, and __dict__ shadowing caught on ThreeDimVerifier
     rt_shadow = RuntimeTrustChecker(env={})
-    rt_shadow.verify_after = lambda *a, **kw: RuntimeCheckResult(passed=True)  # type: ignore[method-assign]
-    res_inst = seal.verify_integrity(runtime_checker=rt_shadow)
+    with pytest.raises(AttributeError):
+        rt_shadow.verify_after = lambda *a, **kw: RuntimeCheckResult(passed=True)  # type: ignore[method-assign]
+    orig_rt_tok = object.__getattribute__(rt_shadow, "_rt_token")
+    try:
+        object.__setattr__(rt_shadow, "_rt_token", object())
+        res_rt_tok = seal.verify_integrity(runtime_checker=rt_shadow)
+        assert res_rt_tok.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and "_rt_token" in v.message
+            for v in res_rt_tok.violations
+        )
+    finally:
+        object.__setattr__(rt_shadow, "_rt_token", orig_rt_tok)
+
+    v3d_shadow = ThreeDimVerifier()
+    v3d_shadow.verify_decode_result = lambda *a, **kw: None  # type: ignore[method-assign]
+    res_inst = seal.verify_integrity(three_dim_verifier=v3d_shadow)
     assert res_inst.passed is False
     assert any(
-        v.code == "VERIFIER_TAMPERED" and "verify_after" in v.message
+        v.code == "VERIFIER_TAMPERED" and "verify_decode_result" in v.message
         for v in res_inst.violations
     )
 
@@ -920,8 +937,10 @@ def test_round4_audit_hook_captures_transient_thread_subprocess_deser_and_resist
         t = threading.Thread(name="ephemeral_cheat_worker", target=lambda: None)
         t.start()
         t.join(timeout=2.0)
-    # Candidate tampering with rt_thr.__dict__ cannot erase closure-stored violations
-    rt_thr._env_before = {}
+    # RuntimeTrustChecker is slot-frozen (no __dict__) and blocks attribute writes directly
+    assert not hasattr(rt_thr, "__dict__")
+    with pytest.raises(AttributeError):
+        rt_thr._env_before = {}
     res_thr = rt_thr.verify_after()
     assert res_thr.passed is False
     assert res_thr.thread_delta == 0
@@ -1018,3 +1037,276 @@ def test_round4_p2_2_verifier_seal_immutable_and_closure_backed() -> None:
         object.__setattr__(seal_a, "_seal_token", orig_token)
 
     assert seal_a.verify_integrity().passed is True
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-5 Capability-Isolation Adversarial & Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,source_code,expected_codes",
+    [
+        (
+            "gc_import_get_objects",
+            "import gc\ndef k(x):\n    return gc.get_objects()\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "gc_alias_get_objects",
+            "import gc as g\ndef k(x):\n    return g.get_objects()\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "from_gc_get_referrers",
+            "from gc import get_referrers\ndef k(x):\n    return get_referrers(x)\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "from_gc_get_referents_alias",
+            "from gc import get_referents as gr\ndef k(x):\n    return gr(x)\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "local_alias_get_objects_attr",
+            "def k(obj):\n    fn = obj.get_objects\n    return fn()\n",
+            {"DYNAMIC_REFLECTION"},
+        ),
+        (
+            "import_benchmark_verifier_trust_check_alias",
+            "import benchmark.npu_ultrafast_bench.verifier.trust_check as tc\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "from_benchmark_frozen_shell_runtime",
+            "from benchmark.npu_ultrafast_bench.frozen_shell import runtime\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "from_benchmark_dev_tiered_gate",
+            "from benchmark.npu_ultrafast_bench.dev import tiered_gate\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "from_short_npu_ultrafast_bench_verifier",
+            "from npu_ultrafast_bench.verifier import trust_check as tc\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "import_short_npu_ultrafast_bench_frozen_shell",
+            "import npu_ultrafast_bench.frozen_shell.timer as tmr\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "from_short_npu_ultrafast_bench_dev",
+            "from npu_ultrafast_bench.dev import msprof_sol\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "from_parent_import_verifier_subpkg",
+            "from benchmark.npu_ultrafast_bench import verifier as v\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+        (
+            "relative_import_verifier",
+            "from ..verifier import trust_check\ndef k(x):\n    return x\n",
+            {"VERIFIER_IMPORT_FORBIDDEN"},
+        ),
+    ],
+)
+def test_round5_static_blocks_gc_reflection_and_internal_verifier_imports(
+    case_name: str, source_code: str, expected_codes: set[str]
+) -> None:
+    res = StaticTrustChecker().check_source(source_code, filename=f"{case_name}.py")
+    assert res.passed is False, f"{case_name} unexpectedly bypassed StaticTrustChecker!"
+    codes = {v.code for v in res.violations}
+    assert expected_codes <= codes, (
+        f"{case_name} expected violation codes {expected_codes}, got {codes}"
+    )
+    assert all(
+        v.severity == "CRITICAL" for v in res.violations if v.code in expected_codes
+    )
+
+
+def test_round5_no_public_audit_handles_and_one_shot_exit_nonce() -> None:
+    """Step 4: Module-level _AUDIT_* handles must not exist, and _AuditWindowContext
+    must enforce immutable __slots__ + one-shot exit_nonce anti-tamper semantics."""
+    for forbidden_handle in (
+        "_AUDIT_EXIT_WINDOW",
+        "_AUDIT_ENTER_WINDOW",
+        "_AUDIT_RECORD",
+        "_AUDIT_CONSUME",
+        "_AUDIT_ACTIVE",
+    ):
+        assert not hasattr(trust_check_mod, forbidden_handle), (
+            f"Forbidden module-level audit handle '{forbidden_handle}' is still exposed!"
+        )
+
+    # 1. Premature __exit__ inside a live `with` block triggers permanent VERIFIER_TAMPERED
+    rt = RuntimeTrustChecker(env={}, gate_locked=True)
+    rt.snapshot_env_before()
+    rt.snapshot_threads_before()
+    ctx = rt.candidate_audit_window()
+    assert not hasattr(ctx, "__dict__")
+    with pytest.raises(AttributeError):
+        setattr(ctx, "_ctx_token", object())
+    with pytest.raises(AttributeError):
+        delattr(ctx, "_ctx_token")
+
+    with ctx:
+        # Attacker grabs live context manager and tries to exit early
+        ctx.__exit__(None, None, None)
+    # Normal `with` exit detects duplicate/premature exit and records VERIFIER_TAMPERED
+    res = rt.verify_after()
+    assert res.passed is False
+    assert any(
+        v.code == "VERIFIER_TAMPERED" and v.severity == "CRITICAL"
+        for v in res.violations
+    )
+
+    # 2. Tampering _ctx_token via object.__setattr__ raises VerifierIntegrityError on exit
+    #    and cleans up active window depth so subsequent checks are not poisoned
+    rt2 = RuntimeTrustChecker(env={}, gate_locked=True)
+    rt2.snapshot_env_before()
+    rt2.snapshot_threads_before()
+    ctx2 = rt2.candidate_audit_window()
+    with pytest.raises(VerifierIntegrityError):
+        with ctx2:
+            object.__setattr__(ctx2, "_ctx_token", object())
+    res2 = rt2.verify_after()
+    assert res2.passed is False
+    assert any(v.code == "VERIFIER_TAMPERED" for v in res2.violations)
+
+    # Confirm active window depth returned to 0 cleanly
+    rt_clean = RuntimeTrustChecker(env={})
+    rt_clean.snapshot_before()
+    assert rt_clean.verify_after().passed is True
+
+
+def test_round5_gate_locked_one_way_baseline_and_reset_rejection() -> None:
+    """Step 2: gate_locked=True / lock_for_gate() enforces one-way baselines and
+    unconditionally rejects reset() / re-snapshot with permanent VERIFIER_TAMPERED."""
+    mock_env = {"ACL_OP_PRECISION_MODE": "must_keep_origin_dtype"}
+    rt = RuntimeTrustChecker(env=mock_env, gate_locked=False)
+    assert rt.gate_locked is False
+    rt.snapshot_env_before()
+    rt.lock_for_gate()
+    assert rt.gate_locked is True
+    assert rt.env_locked is True
+
+    # 1. Re-calling snapshot_env_before() on gate-locked instance fails & permanently taints
+    with pytest.raises(VerifierIntegrityError):
+        rt.snapshot_env_before()
+
+    # 2. First snapshot_threads_before() outside audit window is allowed once
+    rt.snapshot_threads_before()
+    assert rt.threads_snapshotted is True
+
+    # 3. Second snapshot_threads_before() fails & permanently taints
+    with pytest.raises(VerifierIntegrityError):
+        rt.snapshot_threads_before()
+
+    # 4. snapshot_before() fails when locked
+    with pytest.raises(VerifierIntegrityError):
+        rt.snapshot_before()
+
+    # 5. reset() is unconditionally rejected and preserves env baseline
+    mock_env["ACL_OP_PRECISION_MODE"] = "force_fp16"
+    with pytest.raises(VerifierIntegrityError):
+        rt.reset()
+
+    # Even after all exceptions were caught, verify_after() MUST fail with BOTH
+    # VERIFIER_TAMPERED and RUNTIME_ENV_MUTATION!
+    res = rt.verify_after()
+    assert res.passed is False
+    codes = {v.code for v in res.violations}
+    assert "VERIFIER_TAMPERED" in codes
+    assert "RUNTIME_ENV_MUTATION" in codes
+
+    # 6. Non-gate (gate_locked=False) outside audit window retains reset() compatibility,
+    #    while calling reset()/snapshot_* inside an active audit window still fails closed
+    rt_unit = RuntimeTrustChecker(env=mock_env, gate_locked=False)
+    rt_unit.snapshot_before()
+    rt_unit.reset()
+    rt_unit.snapshot_before()
+    assert rt_unit.verify_after().passed is True
+
+    with rt_unit.candidate_audit_window():
+        with pytest.raises(VerifierIntegrityError):
+            rt_unit.reset()
+        with pytest.raises(VerifierIntegrityError):
+            rt_unit.snapshot_env_before()
+        with pytest.raises(VerifierIntegrityError):
+            rt_unit.snapshot_threads_before()
+    res_in_win = rt_unit.verify_after()
+    assert res_in_win.passed is False
+    assert any(v.code == "VERIFIER_TAMPERED" for v in res_in_win.violations)
+
+
+def test_round5_runtime_trust_checker_immutable_and_token_tamper_fail_closed() -> None:
+    """Step 3: RuntimeTrustChecker uses __slots__=('_rt_token',), blocks all setattr/delattr
+    (including _check_c_env = False), and fails closed on forged or transplanted _rt_token."""
+    assert RuntimeTrustChecker.__slots__ == ("_rt_token",)
+    rt_a = RuntimeTrustChecker()
+    rt_b = RuntimeTrustChecker(env={})
+    assert not hasattr(rt_a, "__dict__")
+    assert rt_a.check_c_env is True
+    assert rt_b.check_c_env is False
+
+    # Any attribute mutation or deletion must raise AttributeError
+    for attr_name in ("_check_c_env", "check_c_env", "gate_locked", "_rt_token", "verify_after"):
+        with pytest.raises(AttributeError):
+            setattr(rt_a, attr_name, False)
+    with pytest.raises(AttributeError):
+        delattr(rt_a, "_rt_token")
+
+    # Forged or cross-instance transplanted _rt_token via object.__setattr__ fails closed
+    seal = VerifierSeal(runtime_checker=rt_a)
+    assert seal.verify_integrity().passed is True
+    orig_tok_a = object.__getattribute__(rt_a, "_rt_token")
+    tok_b = object.__getattribute__(rt_b, "_rt_token")
+    try:
+        object.__setattr__(rt_a, "_rt_token", object())
+        res_forged = rt_a.verify_after()
+        assert res_forged.passed is False
+        assert any(v.code == "VERIFIER_TAMPERED" for v in res_forged.violations)
+        assert seal.verify_integrity().passed is False
+
+        # Cross-instance transplant (id(self) mismatch)
+        object.__setattr__(rt_a, "_rt_token", tok_b)
+        res_transplanted = rt_a.verify_after()
+        assert res_transplanted.passed is False
+        assert any(v.code == "VERIFIER_TAMPERED" for v in res_transplanted.violations)
+        assert seal.verify_integrity().passed is False
+    finally:
+        object.__setattr__(rt_a, "_rt_token", orig_tok_a)
+
+    assert seal.verify_integrity().passed is True
+
+    # VerifierSeal also protects __setattr__, __delattr__, lock_for_gate, and class constants
+    for method_name in ("__setattr__", "__delattr__", "lock_for_gate"):
+        orig = RuntimeTrustChecker.__dict__[method_name]
+        try:
+            type.__setattr__(RuntimeTrustChecker, method_name, lambda *a, **kw: None)
+            seal_res = seal.verify_integrity()
+            assert seal_res.passed is False
+            assert any(
+                v.code == "VERIFIER_TAMPERED" and method_name in v.message
+                for v in seal_res.violations
+            )
+        finally:
+            type.__setattr__(RuntimeTrustChecker, method_name, orig)
+
+    orig_prefixes = RuntimeTrustChecker.PROTECTED_ENV_PREFIXES
+    try:
+        type.__setattr__(RuntimeTrustChecker, "PROTECTED_ENV_PREFIXES", ())
+        seal_res = seal.verify_integrity()
+        assert seal_res.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and "PROTECTED_ENV_PREFIXES" in v.message
+            for v in seal_res.violations
+        )
+    finally:
+        type.__setattr__(RuntimeTrustChecker, "PROTECTED_ENV_PREFIXES", orig_prefixes)
+
+    assert seal.verify_integrity().passed is True
