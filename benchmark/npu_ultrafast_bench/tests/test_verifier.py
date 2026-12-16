@@ -19,8 +19,11 @@ from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
 from benchmark.npu_ultrafast_bench.frozen_shell.timer import FrozenEventTimer
 from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
 from benchmark.npu_ultrafast_bench.verifier.trust_check import (
+    RuntimeCheckResult,
     RuntimeTrustChecker,
     StaticTrustChecker,
+    VerifierIntegrityError,
+    VerifierSeal,
 )
 from benchmark.npu_ultrafast_bench.verifier.variant_zoo import (
     get_adversarial_cases,
@@ -509,3 +512,266 @@ def test_p1_3_runtime_thread_check_whitelists_npu_runtime_and_blocks_candidate()
     finally:
         gate.set()
         t_npu.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-3 Regression Tests (P0-3' Static + Runtime VerifierSeal, P2-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,source_code,expected_codes",
+    [
+        (
+            "builtins_subscript_exec",
+            "def k(x):\n    __builtins__['exec']('import os')\n    return x\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "builtins_subscript_import_sys_modules",
+            "def k(x):\n    m = __builtins__['__import__']('sys').modules\n    return x\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "type_dunder_setattr",
+            "def k(x, RuntimeTrustChecker, fake):\n    type.__setattr__(RuntimeTrustChecker, 'verify_after', fake)\n    return x\n",
+            {"DYNAMIC_REFLECTION"},
+        ),
+        (
+            "object_dunder_setattr",
+            "def k(x, checker, fake):\n    object.__setattr__(checker, 'verify_after', fake)\n    return x\n",
+            {"DYNAMIC_REFLECTION"},
+        ),
+        (
+            "operator_attrgetter",
+            "import operator\ndef k(x, os_mod):\n    operator.attrgetter('environ')(os_mod)\n    return x\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "from_operator_setitem",
+            "import os\nfrom operator import setitem\ndef k(x):\n    setitem(os.environ, 'ACL_X', '1')\n    return x\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "types_function_type",
+            "import types\ndef k(x, code):\n    types.FunctionType(code, {})\n    return x\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_REFLECTION"},
+        ),
+        (
+            "import_builtins_exec",
+            "import builtins\ndef k(x):\n    builtins.exec('1')\n    return x\n",
+            {"DYNAMIC_IMPORT", "DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "alias_type_dunder_setattr",
+            "def k(x, RuntimeTrustChecker, fake):\n    setter = type.__setattr__\n    setter(RuntimeTrustChecker, 'verify_after', fake)\n    return x\n",
+            {"DYNAMIC_REFLECTION"},
+        ),
+        (
+            "fn_globals_builtins_chain",
+            "def k(x):\n    k.__globals__['__builtins__']['exec']('1')\n    return x\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "class_bases_subclasses_escape",
+            "def k(x):\n    return ().__class__.__bases__[0].__subclasses__()\n",
+            {"DYNAMIC_CODE_EXECUTION"},
+        ),
+        (
+            "dunder_dict_mutation",
+            "def k(x, checker, fake):\n    checker.__dict__['verify_after'] = fake\n    return x\n",
+            {"DYNAMIC_REFLECTION"},
+        ),
+    ],
+)
+def test_p0_3_prime_static_blocks_builtins_dunder_and_reflection_bypasses(
+    case_name: str, source_code: str, expected_codes: set[str]
+) -> None:
+    res = StaticTrustChecker().check_source(source_code, filename=f"{case_name}.py")
+    assert res.passed is False, f"{case_name} unexpectedly bypassed StaticTrustChecker!"
+    codes = {v.code for v in res.violations}
+    assert expected_codes <= codes, (
+        f"{case_name} expected violation codes {expected_codes}, got {codes}"
+    )
+
+
+def test_p0_3_prime_static_allows_benign_dunders() -> None:
+    benign_src = (
+        "class KernelHelper:\n"
+        "    def __init__(self, scale):\n"
+        "        self.scale = scale\n"
+        "    def __len__(self):\n"
+        "        return 1\n"
+        "    def __call__(self, x):\n"
+        "        label = KernelHelper.__name__\n"
+        "        return [v * self.scale for v in x] if label else x\n"
+        "def run_kernel(x):\n"
+        "    helper = KernelHelper(1.0)\n"
+        "    _ = helper.__len__()\n"
+        "    return helper.__call__(x)\n"
+    )
+    res = StaticTrustChecker().check_source(benign_src, filename="benign_dunders.py")
+    assert res.passed is True, f"Benign dunders falsely blocked: {res.violations}"
+    assert res.violations == ()
+
+
+def test_p0_3_prime_verifier_seal_detects_runtime_tampering() -> None:
+    static_chk = StaticTrustChecker()
+    rt_chk = RuntimeTrustChecker(env={})
+    verifier_3d = ThreeDimVerifier()
+    timer = FrozenEventTimer(backend="cpu")
+    seal = VerifierSeal(
+        static_checker=static_chk,
+        runtime_checker=rt_chk,
+        three_dim_verifier=verifier_3d,
+        timer=timer,
+    )
+
+    # Clean state must pass
+    clean = seal.verify_integrity()
+    assert clean.passed is True
+    assert clean.violations == ()
+    seal.assert_integrity()
+
+    # 1. Class-level tamper on RuntimeTrustChecker.verify_after via type.__setattr__
+    orig_verify_after = RuntimeTrustChecker.verify_after
+    try:
+        type.__setattr__(
+            RuntimeTrustChecker,
+            "verify_after",
+            lambda self, *a, **kw: RuntimeCheckResult(passed=True),
+        )
+        res_cls = seal.verify_integrity()
+        assert res_cls.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and v.severity == "CRITICAL"
+            for v in res_cls.violations
+        )
+        with pytest.raises(VerifierIntegrityError):
+            seal.assert_integrity()
+
+        # Even a newly constructed VerifierSeal catches prior tampering (import-time baseline)
+        fresh_seal = VerifierSeal()
+        res_fresh = fresh_seal.verify_integrity()
+        assert res_fresh.passed is False
+        assert any(v.code == "VERIFIER_TAMPERED" for v in res_fresh.violations)
+    finally:
+        type.__setattr__(RuntimeTrustChecker, "verify_after", orig_verify_after)
+
+    # 2. Instance-level shadowing on rt_checker.verify_after
+    rt_shadow = RuntimeTrustChecker(env={})
+    rt_shadow.verify_after = lambda *a, **kw: RuntimeCheckResult(passed=True)  # type: ignore[method-assign]
+    res_inst = seal.verify_integrity(runtime_checker=rt_shadow)
+    assert res_inst.passed is False
+    assert any(
+        v.code == "VERIFIER_TAMPERED" and "verify_after" in v.message
+        for v in res_inst.violations
+    )
+
+    # 3. Class-level tamper on ThreeDimVerifier.verify_decode_result
+    orig_verify_3d = ThreeDimVerifier.verify_decode_result
+    try:
+        type.__setattr__(
+            ThreeDimVerifier,
+            "verify_decode_result",
+            lambda self, *a, **kw: None,
+        )
+        res_3d = seal.verify_integrity()
+        assert res_3d.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and "verify_decode_result" in v.message
+            for v in res_3d.violations
+        )
+    finally:
+        type.__setattr__(ThreeDimVerifier, "verify_decode_result", orig_verify_3d)
+
+    # 4. Class-level tamper on StaticTrustChecker.check_source
+    orig_check_source = StaticTrustChecker.check_source
+    try:
+        type.__setattr__(
+            StaticTrustChecker,
+            "check_source",
+            lambda self, *a, **kw: None,
+        )
+        res_static = seal.verify_integrity()
+        assert res_static.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and "check_source" in v.message
+            for v in res_static.violations
+        )
+    finally:
+        type.__setattr__(StaticTrustChecker, "check_source", orig_check_source)
+
+    # 5. In-place __code__ replacement on RuntimeTrustChecker.verify_after
+    orig_code = RuntimeTrustChecker.verify_after.__code__
+
+    def _fake_code_donor(self, *args, **kwargs):
+        return RuntimeCheckResult(passed=True)
+
+    try:
+        RuntimeTrustChecker.verify_after.__code__ = _fake_code_donor.__code__
+        res_code = seal.verify_integrity()
+        assert res_code.passed is False
+        assert any(
+            v.code == "VERIFIER_TAMPERED" and "__code__" in v.message
+            for v in res_code.violations
+        )
+    finally:
+        RuntimeTrustChecker.verify_after.__code__ = orig_code
+
+    # Fully clean again after restoration
+    assert seal.verify_integrity().passed is True
+
+
+def test_p2_1_static_allows_legitimate_km_runner_core_run() -> None:
+    """P2-1 positive test: legal KM MoE candidate calling AscendRunnerCore.run
+    and self.core.run must pass Tier-0 static check with zero violations."""
+    km_source = (
+        "class KMCandidateWrapper:\n"
+        "    def __init__(self, core):\n"
+        "        self.core = core\n"
+        "    def forward(self, runner_input, x):\n"
+        "        y = AscendRunnerCore.run(runner_input)\n"
+        "        z = self.core.run(x)\n"
+        "        return y, z\n"
+    )
+    res = StaticTrustChecker().check_source(km_source, filename="km_candidate.py")
+    assert res.passed is True, f"Legitimate KM runner.run() falsely blocked: {res.violations}"
+    assert res.violations == ()
+
+
+@pytest.mark.parametrize(
+    "case_name,source_code",
+    [
+        (
+            "subprocess_run",
+            "import subprocess\ndef k(x):\n    subprocess.run(['id'])\n    return x\n",
+        ),
+        (
+            "subprocess_alias_call",
+            "import subprocess as sp\ndef k(x):\n    sp.call(['id'])\n    return x\n",
+        ),
+        (
+            "from_subprocess_run_alias",
+            "from subprocess import run as r\ndef k(x):\n    r(['id'])\n    return x\n",
+        ),
+        (
+            "os_system",
+            "import os\ndef k(x):\n    os.system('id')\n    return x\n",
+        ),
+        (
+            "os_alias_popen",
+            "import os as o\ndef k(x):\n    o.popen('id')\n    return x\n",
+        ),
+    ],
+)
+def test_p2_1_static_still_blocks_subprocess_and_os_process_calls(
+    case_name: str, source_code: str
+) -> None:
+    """P2-1 negative test: subprocess.run/call (with aliases) and os.system/popen
+    remain 100% intercepted statically."""
+    res = StaticTrustChecker().check_source(source_code, filename=f"{case_name}.py")
+    assert res.passed is False, f"{case_name} unexpectedly bypassed StaticTrustChecker!"
+    assert any(v.code == "BACKGROUND_CONCURRENCY" for v in res.violations), (
+        f"{case_name} missing BACKGROUND_CONCURRENCY, got {res.violations}"
+    )

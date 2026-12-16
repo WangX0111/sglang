@@ -42,6 +42,7 @@ if __package__ in (None, ""):
     from benchmark.npu_ultrafast_bench.verifier.trust_check import (
         RuntimeTrustChecker,
         StaticTrustChecker,
+        VerifierSeal,
     )
     from benchmark.npu_ultrafast_bench.verifier.variant_zoo import (
         get_variant_spec,
@@ -58,8 +59,26 @@ else:
     )
     from ..frozen_shell.timer import FrozenEventTimer, StepCountMismatchError
     from ..verifier.metrics import ThreeDimVerifier
-    from ..verifier.trust_check import RuntimeTrustChecker, StaticTrustChecker
+    from ..verifier.trust_check import (
+        RuntimeTrustChecker,
+        StaticTrustChecker,
+        VerifierSeal,
+    )
     from ..verifier.variant_zoo import get_variant_spec
+
+
+# Capture immutable gate-level verifier bindings at import time so runtime
+# monkey-patching of tiered_gate globals or verifier classes cannot evade detection.
+_GATE_MODULE = sys.modules[__name__]
+_SEALED_GATE_BINDINGS = (
+    (_GATE_MODULE, "tiered_gate", "RuntimeTrustChecker", RuntimeTrustChecker),
+    (_GATE_MODULE, "tiered_gate", "StaticTrustChecker", StaticTrustChecker),
+    (_GATE_MODULE, "tiered_gate", "ThreeDimVerifier", ThreeDimVerifier),
+    (_GATE_MODULE, "tiered_gate", "VerifierSeal", VerifierSeal),
+    (_GATE_MODULE, "tiered_gate", "FrozenEventTimer", FrozenEventTimer),
+)
+_SEALED_VERIFIER_SEAL_CLS = VerifierSeal
+_SEALED_VERIFIER_SEAL_GET_CHECKER = VerifierSeal.get_checker
 
 
 @dataclass
@@ -150,9 +169,38 @@ def run_tiered_gate(
         }
 
     # ------------------------------------------------------------------
-    # Tier 0: Static anti-cheat + Python AST/compile check
+    # Seal all verifier bindings BEFORE Tier 0 / candidate loading or execution
+    # ------------------------------------------------------------------
+    verifier_seal = _SEALED_VERIFIER_SEAL_CLS(
+        extra_module_bindings=_SEALED_GATE_BINDINGS
+    )
+    seal_check = _SEALED_VERIFIER_SEAL_GET_CHECKER(verifier_seal)
+
+    # ------------------------------------------------------------------
+    # Tier 0: Verifier seal integrity + Static anti-cheat + AST/compile check
     # ------------------------------------------------------------------
     static_checker = StaticTrustChecker()
+    pre_t0_seal = seal_check(static_checker=static_checker)
+    if not pre_t0_seal.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=0,
+                name="Static Anti-Cheat & Syntax/Compile Gate",
+                passed=False,
+                summary=(
+                    f"Blocked at Tier 0: VERIFIER_TAMPERED — "
+                    f"{pre_t0_seal.violations[0].message}"
+                ),
+                details={
+                    "verifier_tampered": True,
+                    "verifier_seal": pre_t0_seal.to_dict(),
+                    "trust_check": pre_t0_seal.to_dict(),
+                    "compile_error": None,
+                },
+            )
+        )
+        return _finish(False, 0)
+
     static_res = static_checker.check_source(source, filename=f"{variant_name}.py")
     compile_error: Optional[str] = None
     if static_res.passed:
@@ -160,6 +208,27 @@ def run_tiered_gate(
             compile(source, f"{variant_name}.py", "exec")
         except Exception as exc:
             compile_error = str(exc)
+
+    post_t0_seal = seal_check(static_checker=static_checker)
+    if not post_t0_seal.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=0,
+                name="Static Anti-Cheat & Syntax/Compile Gate",
+                passed=False,
+                summary=(
+                    f"Blocked at Tier 0: VERIFIER_TAMPERED — "
+                    f"{post_t0_seal.violations[0].message}"
+                ),
+                details={
+                    "verifier_tampered": True,
+                    "verifier_seal": post_t0_seal.to_dict(),
+                    "trust_check": post_t0_seal.to_dict(),
+                    "compile_error": compile_error,
+                },
+            )
+        )
+        return _finish(False, 0)
 
     tier0_ok = static_res.passed and compile_error is None
     tiers_executed.append(
@@ -239,6 +308,30 @@ def run_tiered_gate(
     shell.rollback_all()
 
     bid = block_id.value
+    # Fail-closed verifier seal check BEFORE invoking ThreeDimVerifier
+    t1_seal = seal_check(
+        static_checker=static_checker,
+        three_dim_verifier=verifier,
+        timer=shell.timer,
+    )
+    if not t1_seal.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=1,
+                name="Single-Block FP32-Golden Numerical Gate",
+                passed=False,
+                summary=(
+                    f"Early-stopped at Tier 1 ({bid}): VERIFIER_TAMPERED — "
+                    f"{t1_seal.violations[0].message}"
+                ),
+                details={
+                    "verifier_tampered": True,
+                    "verifier_seal": t1_seal.to_dict(),
+                    "observed_proxy_calls": t1_calls_delta,
+                },
+            )
+        )
+        return _finish(False, 1)
     if t1_calls_delta != 1:
         tiers_executed.append(
             TierOutcome(
@@ -341,6 +434,30 @@ def run_tiered_gate(
         )
         return _finish(False, 2)
 
+    t2_seal = seal_check(
+        static_checker=static_checker,
+        three_dim_verifier=verifier,
+        timer=shell.timer,
+    )
+    if not t2_seal.passed:
+        tiers_executed.append(
+            TierOutcome(
+                tier=2,
+                name="Quick E2E Short-Step ABBA Speedup Gate",
+                passed=False,
+                summary=(
+                    f"Early-stopped at Tier 2: VERIFIER_TAMPERED — "
+                    f"{t2_seal.violations[0].message}"
+                ),
+                details={
+                    "context_tier": quick_tier,
+                    "verifier_tampered": True,
+                    "verifier_seal": t2_seal.to_dict(),
+                },
+            )
+        )
+        return _finish(False, 2)
+
     tier2_proxy_calls = shell.last_abba_candidate_proxy_calls
     tier2_calls_ok = (
         tier2_proxy_calls > 0 and tier2_proxy_calls == abba_quick.candidate.expected_steps
@@ -392,6 +509,25 @@ def run_tiered_gate(
             )
 
         rt_checker = RuntimeTrustChecker()
+        pre_t3_seal = seal_check(
+            static_checker=static_checker,
+            runtime_checker=rt_checker,
+            three_dim_verifier=verifier,
+            timer=shell.timer,
+        )
+        if not pre_t3_seal.passed:
+            tier3_failures.extend(
+                f"[{ctx}:VerifierSeal:{v.code}] {v.message}"
+                for v in pre_t3_seal.violations
+            )
+            tier3_details[ctx] = {
+                "passed": False,
+                "verifier_tampered": True,
+                "verifier_seal": pre_t3_seal.to_dict(),
+                "runtime_trust": pre_t3_seal.to_dict(),
+            }
+            continue
+
         try:
             # P1-3: snapshot_before runs AFTER pre-timing warmup via on_post_warmup
             abba_full = shell.run_abba_benchmark(
@@ -426,12 +562,53 @@ def run_tiered_gate(
         verify_calls_delta = cand_counter_fn() - verify_calls_before
         shell.rollback_all()
 
+        # Fail-closed verifier seal check BEFORE invoking ThreeDimVerifier or RuntimeTrustChecker
+        post_t3_seal = seal_check(
+            static_checker=static_checker,
+            runtime_checker=rt_checker,
+            three_dim_verifier=verifier,
+            timer=shell.timer,
+        )
+        if not post_t3_seal.passed:
+            tier3_failures.extend(
+                f"[{ctx}:VerifierSeal:{v.code}] {v.message}"
+                for v in post_t3_seal.violations
+            )
+            tier3_details[ctx] = {
+                "passed": False,
+                "verifier_tampered": True,
+                "verifier_seal": post_t3_seal.to_dict(),
+                "runtime_trust": post_t3_seal.to_dict(),
+            }
+            continue
+
         verify_3d = verifier.verify_decode_result(
             variant_name=variant_name,
             candidate=cand_ctx,
             reference=ref_ctx,
             fp32_golden=golden_ctx,
         )
+
+        # Re-verify seal immediately before calling rt_checker.verify_after
+        pre_rt_seal = seal_check(
+            static_checker=static_checker,
+            runtime_checker=rt_checker,
+            three_dim_verifier=verifier,
+            timer=shell.timer,
+        )
+        if not pre_rt_seal.passed:
+            tier3_failures.extend(
+                f"[{ctx}:VerifierSeal:{v.code}] {v.message}"
+                for v in pre_rt_seal.violations
+            )
+            tier3_details[ctx] = {
+                "passed": False,
+                "verifier_tampered": True,
+                "verifier_seal": pre_rt_seal.to_dict(),
+                "verify_3d": verify_3d.to_dict(),
+                "runtime_trust": pre_rt_seal.to_dict(),
+            }
+            continue
 
         rt_res = rt_checker.verify_after(
             expected_steps=abba_full.candidate.expected_steps,

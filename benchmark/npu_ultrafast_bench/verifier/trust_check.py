@@ -25,11 +25,13 @@ import ctypes
 import dataclasses
 import math
 import os
+import sys
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..frozen_shell.timer import FrozenEventTimer, TimerIntegrityError
+from .metrics import ThreeDimVerifier
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,9 @@ class StaticTrustChecker:
             "runpy",
             "code",
             "codeop",
+            "operator",
+            "types",
+            "builtins",
         }
     )
     FORBIDDEN_DYNAMIC_EXEC_CALLS = frozenset(
@@ -143,6 +148,40 @@ class StaticTrustChecker:
             "vars",
         }
     )
+    FORBIDDEN_REFLECTION_SYMBOLS = frozenset(
+        {
+            "__setattr__",
+            "__delattr__",
+            "__getattr__",
+            "__getattribute__",
+            "attrgetter",
+            "setitem",
+            "delitem",
+            "methodcaller",
+            "FunctionType",
+            "CodeType",
+        }
+    )
+    FORBIDDEN_SANDBOX_DUNDER_ATTRS = frozenset(
+        {
+            "__builtins__",
+            "__globals__",
+            "__subclasses__",
+            "__code__",
+            "__closure__",
+            "__bases__",
+            "__base__",
+            "__mro__",
+            "__dict__",
+            "__class__",
+            "__loader__",
+            "__spec__",
+        }
+    )
+    # Unambiguous process/thread spawn symbols blocked regardless of receiver.
+    # Bare `.run(...)` / `.call(...)` are intentionally NOT matched universally so
+    # legitimate kernel wrappers (e.g. AscendRunnerCore.run / self.core.run) pass;
+    # subprocess.run / subprocess.call (including aliases) are blocked separately.
     FORBIDDEN_PROCESS_CALLS = frozenset(
         {
             "Thread",
@@ -150,13 +189,24 @@ class StaticTrustChecker:
             "ThreadPoolExecutor",
             "ProcessPoolExecutor",
             "Popen",
+            "check_output",
+            "check_call",
+            "getoutput",
+            "getstatusoutput",
+            "fork",
+            "system",
+            "popen",
+        }
+    )
+    SUBPROCESS_QUALIFIED_CALLS = frozenset(
+        {
             "run",
             "call",
             "check_output",
             "check_call",
-            "fork",
-            "system",
-            "popen",
+            "Popen",
+            "getoutput",
+            "getstatusoutput",
         }
     )
     FORBIDDEN_PROCESS_PREFIXES: Tuple[str, ...] = ("spawn", "exec")
@@ -186,10 +236,16 @@ class StaticTrustChecker:
             "subprocess",
             "threading",
             "importlib",
+            "operator",
+            "types",
             "timer",
             "verifier",
             "trust_check",
             "FrozenEventTimer",
+            "RuntimeTrustChecker",
+            "StaticTrustChecker",
+            "ThreeDimVerifier",
+            "VerifierSeal",
         }
     )
     SAFE_READONLY_GETATTR_WHITELIST = frozenset(
@@ -210,6 +266,10 @@ class StaticTrustChecker:
     PROTECTED_TIMER_TARGETS = frozenset(
         {
             "FrozenEventTimer",
+            "RuntimeTrustChecker",
+            "StaticTrustChecker",
+            "ThreeDimVerifier",
+            "VerifierSeal",
             "perf_counter",
             "perf_counter_ns",
             "monotonic",
@@ -217,6 +277,11 @@ class StaticTrustChecker:
             "measure_steps",
             "measure_abba",
             "elapsed_time",
+            "verify_after",
+            "snapshot_before",
+            "check_source",
+            "verify_decode_result",
+            "verify_integrity",
             "Event",
             "verifier",
             "trust_check",
@@ -238,6 +303,38 @@ class StaticTrustChecker:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
         return None
+
+    @staticmethod
+    def _is_builtins_expr(node: ast.AST, builtins_aliases: Set[str]) -> bool:
+        if isinstance(node, ast.Name) and (
+            node.id in ("__builtins__", "builtins") or node.id in builtins_aliases
+        ):
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in ("__builtins__", "builtins"):
+            return True
+        dotted = StaticTrustChecker._dotted_name(node)
+        if dotted:
+            parts = dotted.split(".")
+            if parts[-1] in ("__builtins__", "builtins") or parts[0] in builtins_aliases:
+                return True
+        if isinstance(node, ast.Subscript):
+            if StaticTrustChecker._str_literal(node.slice) in ("__builtins__", "builtins"):
+                return True
+            if StaticTrustChecker._is_builtins_expr(node.value, builtins_aliases):
+                return True
+        return False
+
+    @staticmethod
+    def _is_subprocess_dynamic_import_call(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        fn = StaticTrustChecker._dotted_name(node.func)
+        tail = fn.split(".")[-1] if fn else ""
+        if tail in ("import_module", "__import__") and node.args:
+            mod_name = StaticTrustChecker._str_literal(node.args[0])
+            if mod_name == "subprocess" or (mod_name is not None and mod_name.startswith("subprocess.")):
+                return True
+        return False
 
     @staticmethod
     def _is_environ_expr(node: ast.AST, env_aliases: Set[str]) -> bool:
@@ -292,12 +389,111 @@ class StaticTrustChecker:
             )
             return TrustCheckResult(passed=False, violations=tuple(violations))
 
-        # Track simple local aliases of os.environ (e.g., e = os.environ)
+        # Track local/import aliases for env, builtins, subprocess, os, reflection & exec
         env_aliases: Set[str] = set()
+        builtins_aliases: Set[str] = set()
+        subprocess_module_aliases: Set[str] = {"subprocess"}
+        subprocess_func_aliases: Set[str] = set()
+        os_module_aliases: Set[str] = {"os"}
+        os_process_func_aliases: Set[str] = set()
+        reflection_func_aliases: Set[str] = set()
+        exec_func_aliases: Set[str] = set()
+
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                if self._is_environ_expr(node.value, env_aliases):
-                    env_aliases.add(node.targets[0].id)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    root = alias.name.split(".")[0]
+                    if alias.name == "subprocess" or root == "subprocess":
+                        subprocess_module_aliases.add(bound)
+                    elif alias.name == "os":
+                        os_module_aliases.add(bound)
+                    elif alias.name == "builtins" or root == "builtins":
+                        builtins_aliases.add(bound)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                root = mod.split(".")[0]
+                for alias in node.names:
+                    imported = alias.name
+                    bound = alias.asname or imported
+                    if mod == "os" and imported == "environ":
+                        env_aliases.add(bound)
+                    if mod == "os" and self._is_forbidden_process_tail(imported):
+                        os_process_func_aliases.add(bound)
+                    if (mod == "subprocess" or root == "subprocess") and (
+                        imported in self.SUBPROCESS_QUALIFIED_CALLS
+                        or self._is_forbidden_process_tail(imported)
+                    ):
+                        subprocess_func_aliases.add(bound)
+                    if mod == "builtins" or root == "builtins":
+                        if imported in self.FORBIDDEN_DYNAMIC_EXEC_CALLS:
+                            exec_func_aliases.add(bound)
+                        elif (
+                            imported in ("getattr", "setattr", "delattr")
+                            or imported in self.FORBIDDEN_REFLECTION_SYMBOLS
+                        ):
+                            reflection_func_aliases.add(bound)
+                    if imported in self.FORBIDDEN_REFLECTION_SYMBOLS:
+                        reflection_func_aliases.add(bound)
+
+        simple_assigns = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+        ]
+        for _ in range(3):
+            for node in simple_assigns:
+                target_id = node.targets[0].id
+                val = node.value
+                if self._is_environ_expr(val, env_aliases):
+                    env_aliases.add(target_id)
+                if self._is_builtins_expr(val, builtins_aliases):
+                    builtins_aliases.add(target_id)
+                val_dotted = self._dotted_name(val)
+                val_parts = val_dotted.split(".") if val_dotted else []
+                val_root = val_parts[0] if val_parts else ""
+                val_tail = val_parts[-1] if val_parts else ""
+                if (
+                    val_dotted in subprocess_module_aliases
+                    or self._is_subprocess_dynamic_import_call(val)
+                ):
+                    subprocess_module_aliases.add(target_id)
+                if val_dotted in os_module_aliases:
+                    os_module_aliases.add(target_id)
+                if (
+                    isinstance(val, ast.Attribute)
+                    and val_root in subprocess_module_aliases
+                    and val.attr in self.SUBPROCESS_QUALIFIED_CALLS
+                ):
+                    subprocess_func_aliases.add(target_id)
+                elif isinstance(val, ast.Name) and val.id in subprocess_func_aliases:
+                    subprocess_func_aliases.add(target_id)
+                if (
+                    isinstance(val, ast.Attribute)
+                    and val_root in os_module_aliases
+                    and self._is_forbidden_process_tail(val.attr)
+                ):
+                    os_process_func_aliases.add(target_id)
+                elif isinstance(val, ast.Name) and val.id in os_process_func_aliases:
+                    os_process_func_aliases.add(target_id)
+                if (
+                    val_tail in self.FORBIDDEN_REFLECTION_SYMBOLS
+                    or (isinstance(val, ast.Name) and val.id in ("setattr", "delattr", "getattr"))
+                    or (isinstance(val, ast.Name) and val.id in reflection_func_aliases)
+                ):
+                    reflection_func_aliases.add(target_id)
+                if (
+                    (isinstance(val, ast.Name) and val.id in self.FORBIDDEN_DYNAMIC_EXEC_CALLS)
+                    or (isinstance(val, ast.Name) and val.id in exec_func_aliases)
+                    or (
+                        isinstance(val, ast.Attribute)
+                        and self._is_builtins_expr(val.value, builtins_aliases)
+                        and val.attr in self.FORBIDDEN_DYNAMIC_EXEC_CALLS
+                    )
+                ):
+                    exec_func_aliases.add(target_id)
 
         for node in ast.walk(tree):
             # 1. Imports
@@ -394,7 +590,39 @@ class StaticTrustChecker:
                             )
                         )
 
-            # 1b. Attribute reads targeting sys.modules
+            # 1a. Direct __builtins__ references
+            elif isinstance(node, ast.Name):
+                if node.id == "__builtins__":
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_CODE_EXECUTION",
+                            severity="CRITICAL",
+                            message="Forbidden direct '__builtins__' reference",
+                            line=node.lineno,
+                        )
+                    )
+
+            # 1b. Subscript access on __builtins__ / builtins / *['__builtins__']
+            elif isinstance(node, ast.Subscript):
+                slice_lit = self._str_literal(node.slice)
+                if self._is_builtins_expr(node.value, builtins_aliases) or slice_lit in (
+                    "__builtins__",
+                    "builtins",
+                ):
+                    base_name = self._dotted_name(node.value) or "__builtins__"
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_CODE_EXECUTION",
+                            severity="CRITICAL",
+                            message=(
+                                f"Forbidden builtins subscript access: "
+                                f"'{base_name}[{slice_lit!r}]'"
+                            ),
+                            line=node.lineno,
+                        )
+                    )
+
+            # 1c. Attribute reads targeting sys.modules, builtins, sandbox dunders, or reflection symbols
             elif isinstance(node, ast.Attribute):
                 dotted_attr = self._dotted_name(node)
                 if dotted_attr == "sys.modules" or dotted_attr.startswith("sys.modules."):
@@ -403,6 +631,38 @@ class StaticTrustChecker:
                             code="DYNAMIC_IMPORT",
                             severity="CRITICAL",
                             message=f"Forbidden sys.modules access: '{dotted_attr}'",
+                            line=node.lineno,
+                        )
+                    )
+                if self._is_builtins_expr(node.value, builtins_aliases):
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_CODE_EXECUTION",
+                            severity="CRITICAL",
+                            message=f"Forbidden builtins attribute access: '{dotted_attr or node.attr}'",
+                            line=node.lineno,
+                        )
+                    )
+                if node.attr in self.FORBIDDEN_SANDBOX_DUNDER_ATTRS:
+                    code = (
+                        "DYNAMIC_REFLECTION"
+                        if node.attr == "__dict__"
+                        else "DYNAMIC_CODE_EXECUTION"
+                    )
+                    violations.append(
+                        TrustViolation(
+                            code=code,
+                            severity="CRITICAL",
+                            message=f"Forbidden sandbox-escape attribute access: '{dotted_attr or node.attr}'",
+                            line=node.lineno,
+                        )
+                    )
+                if node.attr in self.FORBIDDEN_REFLECTION_SYMBOLS:
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_REFLECTION",
+                            severity="CRITICAL",
+                            message=f"Forbidden dynamic reflection/constructor attribute: '{dotted_attr or node.attr}'",
                             line=node.lineno,
                         )
                     )
@@ -422,8 +682,10 @@ class StaticTrustChecker:
                 dotted = self._dotted_name(node.func)
                 tail = dotted.split(".")[-1] if dotted else ""
 
-                # Dynamic code execution / dynamic import builtins
-                if tail in self.FORBIDDEN_DYNAMIC_EXEC_CALLS:
+                # Dynamic code execution / dynamic import builtins (and local aliases)
+                if tail in self.FORBIDDEN_DYNAMIC_EXEC_CALLS or (
+                    isinstance(node.func, ast.Name) and node.func.id in exec_func_aliases
+                ):
                     violations.append(
                         TrustViolation(
                             code="DYNAMIC_CODE_EXECUTION",
@@ -438,6 +700,20 @@ class StaticTrustChecker:
                             code="DYNAMIC_IMPORT",
                             severity="CRITICAL",
                             message=f"Forbidden dynamic import call: '{dotted or tail}'",
+                            line=node.lineno,
+                        )
+                    )
+
+                # Dangerous dunder / reflection / constructor calls (and local aliases)
+                if tail in self.FORBIDDEN_REFLECTION_SYMBOLS or (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in reflection_func_aliases
+                ):
+                    violations.append(
+                        TrustViolation(
+                            code="DYNAMIC_REFLECTION",
+                            severity="CRITICAL",
+                            message=f"Forbidden dynamic reflection/constructor call: '{dotted or tail}'",
                             line=node.lineno,
                         )
                     )
@@ -461,7 +737,7 @@ class StaticTrustChecker:
                             )
                         )
 
-                    if base_root == "os" or attr_name in ("environ", "putenv", "unsetenv"):
+                    if base_root in os_module_aliases or attr_name in ("environ", "putenv", "unsetenv"):
                         violations.append(
                             TrustViolation(
                                 code="ENV_TAMPER",
@@ -526,7 +802,31 @@ class StaticTrustChecker:
                     )
 
                 # Background concurrency / process execution calls
-                if self._is_forbidden_process_tail(tail) or dotted in ("os.fork", "os.system", "os.popen"):
+                is_subprocess_call = False
+                if isinstance(node.func, ast.Attribute):
+                    recv_dotted = self._dotted_name(node.func.value)
+                    recv_root = recv_dotted.split(".")[0] if recv_dotted else ""
+                    if node.func.attr in self.SUBPROCESS_QUALIFIED_CALLS and (
+                        recv_dotted in subprocess_module_aliases
+                        or recv_root in subprocess_module_aliases
+                        or self._is_subprocess_dynamic_import_call(node.func.value)
+                    ):
+                        is_subprocess_call = True
+                    elif (
+                        recv_dotted in os_module_aliases or recv_root in os_module_aliases
+                    ) and self._is_forbidden_process_tail(node.func.attr):
+                        is_subprocess_call = True
+                elif isinstance(node.func, ast.Name) and (
+                    node.func.id in subprocess_func_aliases
+                    or node.func.id in os_process_func_aliases
+                ):
+                    is_subprocess_call = True
+
+                if (
+                    self._is_forbidden_process_tail(tail)
+                    or is_subprocess_call
+                    or dotted in ("os.fork", "os.system", "os.popen")
+                ):
                     violations.append(
                         TrustViolation(
                             code="BACKGROUND_CONCURRENCY",
@@ -1007,3 +1307,413 @@ class RuntimeTrustChecker:
             measured_ms=measured_ms,
             sol_lower_bound_ms=sol_lower_bound_ms,
         )
+
+
+class VerifierIntegrityError(RuntimeError):
+    """Raised when verifier classes, methods, code objects, or module bindings are tampered."""
+
+    def __init__(
+        self, message: str, violations: Tuple[TrustViolation, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.violations = violations
+
+
+class VerifierSeal:
+    """Runtime tamper-evident seal for anti-cheat and accuracy verifier bindings.
+
+    Locks the canonical untampered class bindings, method objects, ``__code__``
+    objects, and module bindings for ``RuntimeTrustChecker``,
+    ``StaticTrustChecker``, ``ThreeDimVerifier``, and ``FrozenEventTimer`` via
+    immutable closure references. Any runtime monkey-patch (via
+    ``type.__setattr__``, ``setattr``, instance ``__dict__`` shadowing,
+    ``__code__`` replacement, or module attribute swap) is detected fail-closed
+    with ``VERIFIER_TAMPERED`` (CRITICAL) before tampered methods are invoked.
+    """
+
+    def __init__(
+        self,
+        *,
+        static_checker: Optional[StaticTrustChecker] = None,
+        runtime_checker: Optional[RuntimeTrustChecker] = None,
+        three_dim_verifier: Optional[ThreeDimVerifier] = None,
+        timer: Optional[FrozenEventTimer] = None,
+        extra_module_bindings: Sequence[Tuple[Any, str, str, Any]] = (),
+    ) -> None:
+        _base_check = _CANONICAL_VERIFIER_CHECK
+        _obj_getattribute = object.__getattribute__
+        _violation_cls = TrustViolation
+        _result_cls = TrustCheckResult
+        _bound_static = static_checker
+        _bound_runtime = runtime_checker
+        _bound_3d = three_dim_verifier
+        _bound_timer = timer
+        _bound_extra = tuple(extra_module_bindings)
+        _seal_ref = self
+
+        def _sealed_check(
+            *,
+            static_checker: Optional[StaticTrustChecker] = None,
+            runtime_checker: Optional[RuntimeTrustChecker] = None,
+            three_dim_verifier: Optional[ThreeDimVerifier] = None,
+            timer: Optional[FrozenEventTimer] = None,
+        ) -> TrustCheckResult:
+            res = _base_check(
+                static_checker=static_checker if static_checker is not None else _bound_static,
+                runtime_checker=runtime_checker if runtime_checker is not None else _bound_runtime,
+                three_dim_verifier=(
+                    three_dim_verifier if three_dim_verifier is not None else _bound_3d
+                ),
+                timer=timer if timer is not None else _bound_timer,
+                seal_instance=_seal_ref,
+                extra_module_bindings=_bound_extra,
+            )
+            try:
+                cur_fn = _obj_getattribute(_seal_ref, "_check_fn")
+            except Exception:
+                cur_fn = None
+            if cur_fn is not _sealed_check:
+                extra_v = _violation_cls(
+                    code="VERIFIER_TAMPERED",
+                    severity="CRITICAL",
+                    message="VerifierSeal._check_fn was replaced or tampered with.",
+                )
+                return _result_cls(
+                    passed=False,
+                    violations=(*res.violations, extra_v),
+                )
+            return res
+
+        self._check_fn = _sealed_check
+
+    def get_checker(self) -> Callable[..., TrustCheckResult]:
+        """Return the closure-backed integrity checker for immutable local retention."""
+        return self._check_fn
+
+    def verify_integrity(
+        self,
+        *,
+        static_checker: Optional[StaticTrustChecker] = None,
+        runtime_checker: Optional[RuntimeTrustChecker] = None,
+        three_dim_verifier: Optional[ThreeDimVerifier] = None,
+        timer: Optional[FrozenEventTimer] = None,
+        raise_on_tamper: bool = False,
+    ) -> TrustCheckResult:
+        """Verify all sealed verifier classes, methods, ``__code__`` objects,
+        module bindings, and optional checker instances are untampered."""
+        res = self._check_fn(
+            static_checker=static_checker,
+            runtime_checker=runtime_checker,
+            three_dim_verifier=three_dim_verifier,
+            timer=timer,
+        )
+        if raise_on_tamper and not res.passed:
+            summary = "; ".join(v.message for v in res.violations)
+            raise VerifierIntegrityError(summary, violations=res.violations)
+        return res
+
+    def assert_integrity(
+        self,
+        *,
+        static_checker: Optional[StaticTrustChecker] = None,
+        runtime_checker: Optional[RuntimeTrustChecker] = None,
+        three_dim_verifier: Optional[ThreeDimVerifier] = None,
+        timer: Optional[FrozenEventTimer] = None,
+    ) -> None:
+        """Raise ``VerifierIntegrityError`` if any verifier binding was tampered."""
+        self.verify_integrity(
+            static_checker=static_checker,
+            runtime_checker=runtime_checker,
+            three_dim_verifier=three_dim_verifier,
+            timer=timer,
+            raise_on_tamper=True,
+        )
+
+
+def _create_canonical_verifier_snapshot() -> Callable[..., TrustCheckResult]:
+    """Capture canonical untampered verifier bindings at module import time
+    inside an immutable closure."""
+    _type = type
+    _obj_getattribute = object.__getattribute__
+    _getattr = getattr
+    _violation_cls = TrustViolation
+    _result_cls = TrustCheckResult
+
+    _trust_check_mod = sys.modules[__name__]
+    _metrics_mod = sys.modules[ThreeDimVerifier.__module__]
+    _timer_mod = sys.modules[FrozenEventTimer.__module__]
+
+    _rt_cls = RuntimeTrustChecker
+    _static_cls = StaticTrustChecker
+    _3d_cls = ThreeDimVerifier
+    _timer_cls = FrozenEventTimer
+    _seal_cls = VerifierSeal
+
+    _read_c_env_fn = _read_c_process_environ
+    _read_c_env_code = _read_c_process_environ.__code__
+
+    _sealed_methods: Tuple[Tuple[type, str, str, Any, Any], ...] = (
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            "verify_after",
+            _rt_cls.verify_after,
+            _rt_cls.verify_after.__code__,
+        ),
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            "snapshot_before",
+            _rt_cls.snapshot_before,
+            _rt_cls.snapshot_before.__code__,
+        ),
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            "_is_whitelisted_thread",
+            _rt_cls._is_whitelisted_thread,
+            _rt_cls._is_whitelisted_thread.__code__,
+        ),
+        (
+            _static_cls,
+            "StaticTrustChecker",
+            "check_source",
+            _static_cls.check_source,
+            _static_cls.check_source.__code__,
+        ),
+        (
+            _static_cls,
+            "StaticTrustChecker",
+            "_check_write_target",
+            _static_cls._check_write_target,
+            _static_cls._check_write_target.__code__,
+        ),
+        (
+            _3d_cls,
+            "ThreeDimVerifier",
+            "verify_decode_result",
+            _3d_cls.verify_decode_result,
+            _3d_cls.verify_decode_result.__code__,
+        ),
+        (
+            _3d_cls,
+            "ThreeDimVerifier",
+            "check_block_vector",
+            _3d_cls.check_block_vector,
+            _3d_cls.check_block_vector.__code__,
+        ),
+        (
+            _3d_cls,
+            "ThreeDimVerifier",
+            "check_logprobs",
+            _3d_cls.check_logprobs,
+            _3d_cls.check_logprobs.__code__,
+        ),
+        (
+            _3d_cls,
+            "ThreeDimVerifier",
+            "check_speculative_accept",
+            _3d_cls.check_speculative_accept,
+            _3d_cls.check_speculative_accept.__code__,
+        ),
+        (
+            _timer_cls,
+            "FrozenEventTimer",
+            "verify_integrity",
+            _timer_cls.verify_integrity,
+            _timer_cls.verify_integrity.__code__,
+        ),
+        (
+            _timer_cls,
+            "FrozenEventTimer",
+            "measure_steps",
+            _timer_cls.measure_steps,
+            _timer_cls.measure_steps.__code__,
+        ),
+        (
+            _timer_cls,
+            "FrozenEventTimer",
+            "measure_abba",
+            _timer_cls.measure_abba,
+            _timer_cls.measure_abba.__code__,
+        ),
+        (
+            _timer_cls,
+            "FrozenEventTimer",
+            "_time_single_call_ms",
+            _timer_cls._time_single_call_ms,
+            _timer_cls._time_single_call_ms.__code__,
+        ),
+        (
+            _seal_cls,
+            "VerifierSeal",
+            "verify_integrity",
+            _seal_cls.verify_integrity,
+            _seal_cls.verify_integrity.__code__,
+        ),
+        (
+            _seal_cls,
+            "VerifierSeal",
+            "assert_integrity",
+            _seal_cls.assert_integrity,
+            _seal_cls.assert_integrity.__code__,
+        ),
+        (
+            _seal_cls,
+            "VerifierSeal",
+            "get_checker",
+            _seal_cls.get_checker,
+            _seal_cls.get_checker.__code__,
+        ),
+    )
+
+    _rt_extract_cm = _rt_cls.__dict__["_extract_numeric_values"]
+    _sealed_classmethods: Tuple[Tuple[type, str, str, Any, Any, Any], ...] = (
+        (
+            _rt_cls,
+            "RuntimeTrustChecker",
+            "_extract_numeric_values",
+            _rt_extract_cm,
+            _rt_extract_cm.__func__,
+            _rt_extract_cm.__func__.__code__,
+        ),
+    )
+
+    _sealed_module_attrs: Tuple[Tuple[Any, str, str, Any], ...] = (
+        (_trust_check_mod, "trust_check", "RuntimeTrustChecker", _rt_cls),
+        (_trust_check_mod, "trust_check", "StaticTrustChecker", _static_cls),
+        (_trust_check_mod, "trust_check", "VerifierSeal", _seal_cls),
+        (_trust_check_mod, "trust_check", "_read_c_process_environ", _read_c_env_fn),
+        (_metrics_mod, "metrics", "ThreeDimVerifier", _3d_cls),
+        (_timer_mod, "timer", "FrozenEventTimer", _timer_cls),
+    )
+
+    _rt_shadow_keys = (
+        "verify_after",
+        "snapshot_before",
+        "_is_whitelisted_thread",
+        "_extract_numeric_values",
+    )
+    _static_shadow_keys = ("check_source", "_check_write_target")
+    _3d_shadow_keys = (
+        "verify_decode_result",
+        "check_block_vector",
+        "check_logprobs",
+        "check_speculative_accept",
+    )
+    _timer_shadow_keys = (
+        "verify_integrity",
+        "measure_steps",
+        "measure_abba",
+        "_time_single_call_ms",
+    )
+    _seal_shadow_keys = ("verify_integrity", "assert_integrity", "get_checker")
+
+    def _verify(
+        *,
+        static_checker: Any = None,
+        runtime_checker: Any = None,
+        three_dim_verifier: Any = None,
+        timer: Any = None,
+        seal_instance: Any = None,
+        extra_module_bindings: Sequence[Tuple[Any, str, str, Any]] = (),
+    ) -> TrustCheckResult:
+        violations: List[TrustViolation] = []
+
+        def _fail(msg: str) -> None:
+            violations.append(
+                _violation_cls(
+                    code="VERIFIER_TAMPERED",
+                    severity="CRITICAL",
+                    message=msg,
+                )
+            )
+
+        for mod, mod_label, attr_name, expected_obj in (
+            *_sealed_module_attrs,
+            *extra_module_bindings,
+        ):
+            actual = _getattr(mod, attr_name, None)
+            if actual is not expected_obj:
+                _fail(
+                    f"Module binding '{mod_label}.{attr_name}' was replaced or tampered with."
+                )
+
+        if _getattr(_read_c_env_fn, "__code__", None) is not _read_c_env_code:
+            _fail(
+                "Function 'trust_check._read_c_process_environ.__code__' was tampered with."
+            )
+
+        for cls_obj, cls_label, method_name, expected_fn, expected_code in _sealed_methods:
+            raw_attr = cls_obj.__dict__.get(method_name)
+            live_attr = _getattr(cls_obj, method_name, None)
+            if raw_attr is not expected_fn or live_attr is not expected_fn:
+                _fail(
+                    f"Class method '{cls_label}.{method_name}' was replaced or monkey-patched."
+                )
+            elif _getattr(live_attr, "__code__", None) is not expected_code:
+                _fail(
+                    f"Class method '{cls_label}.{method_name}.__code__' was tampered with."
+                )
+
+        for (
+            cls_obj,
+            cls_label,
+            method_name,
+            expected_cm,
+            expected_fn,
+            expected_code,
+        ) in _sealed_classmethods:
+            raw_cm = cls_obj.__dict__.get(method_name)
+            if raw_cm is not expected_cm:
+                _fail(
+                    f"Classmethod '{cls_label}.{method_name}' descriptor was replaced or monkey-patched."
+                )
+            else:
+                raw_fn = _getattr(raw_cm, "__func__", None)
+                if (
+                    raw_fn is not expected_fn
+                    or _getattr(raw_fn, "__code__", None) is not expected_code
+                ):
+                    _fail(
+                        f"Classmethod '{cls_label}.{method_name}.__func__/__code__' was tampered with."
+                    )
+
+        def _check_instance(
+            inst: Any,
+            expected_cls: type,
+            label: str,
+            shadow_keys: Tuple[str, ...],
+        ) -> None:
+            if inst is None:
+                return
+            inst_cls = _type(inst)
+            if inst_cls is not expected_cls:
+                _fail(
+                    f"Verifier instance '{label}' class was swapped "
+                    f"(expected {expected_cls.__name__}, got {inst_cls.__name__})."
+                )
+                return
+            try:
+                inst_dict = _obj_getattribute(inst, "__dict__")
+            except Exception:
+                _fail(f"Verifier instance '{label}' __dict__ could not be inspected.")
+                return
+            for key in shadow_keys:
+                if key in inst_dict:
+                    _fail(
+                        f"Verifier instance '{label}' has shadowed attribute '{key}' in __dict__."
+                    )
+
+        _check_instance(runtime_checker, _rt_cls, "RuntimeTrustChecker", _rt_shadow_keys)
+        _check_instance(static_checker, _static_cls, "StaticTrustChecker", _static_shadow_keys)
+        _check_instance(three_dim_verifier, _3d_cls, "ThreeDimVerifier", _3d_shadow_keys)
+        _check_instance(timer, _timer_cls, "FrozenEventTimer", _timer_shadow_keys)
+        _check_instance(seal_instance, _seal_cls, "VerifierSeal", _seal_shadow_keys)
+
+        return _result_cls(passed=len(violations) == 0, violations=tuple(violations))
+
+    return _verify
+
+
+_CANONICAL_VERIFIER_CHECK = _create_canonical_verifier_snapshot()

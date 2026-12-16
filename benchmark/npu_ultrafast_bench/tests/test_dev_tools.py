@@ -5,7 +5,9 @@ resident_ab, tiered_gate, npu_queue, and msprof_sol.
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 from benchmark.npu_ultrafast_bench.dev import (
@@ -15,6 +17,16 @@ from benchmark.npu_ultrafast_bench.dev import (
     tiered_gate,
 )
 from benchmark.npu_ultrafast_bench.frozen_shell.blocks import BlockId
+from benchmark.npu_ultrafast_bench.frozen_shell.runtime import (
+    ResidentDecodeShell,
+    ShellConfig,
+)
+from benchmark.npu_ultrafast_bench.verifier.metrics import ThreeDimVerifier
+from benchmark.npu_ultrafast_bench.verifier.trust_check import (
+    RuntimeCheckResult,
+    RuntimeTrustChecker,
+)
+from benchmark.npu_ultrafast_bench.verifier.variant_zoo import get_variant_spec
 
 
 def test_resident_ab_cli_mock_end_to_end(tmp_path: Path) -> None:
@@ -435,3 +447,154 @@ def test_p1_5_msprof_sol_steps_aicore_time_unclassified_and_utf8_bom(tmp_path: P
 
     md = msprof_sol.render_markdown_report(summary)
     assert "HARDWARE NPU — HARDWARE VERIFIED" in md
+
+
+# ---------------------------------------------------------------------------
+# RLCR Round-3 End-to-End Runtime VerifierSeal Regression Tests (P0-3')
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_prime_tiered_gate_blocks_pre_tampered_runtime_trust_checker() -> None:
+    """Even if RuntimeTrustChecker.verify_after is monkey-patched BEFORE tiered_gate
+    starts, VerifierSeal catches VERIFIER_TAMPERED fail-closed and NEVER calls the fake."""
+    orig_verify_after = RuntimeTrustChecker.verify_after
+    fake_called = {"count": 0}
+
+    def fake_verify_after(self, *args, **kwargs):
+        fake_called["count"] += 1
+        return RuntimeCheckResult(passed=True)
+
+    try:
+        type.__setattr__(RuntimeTrustChecker, "verify_after", fake_verify_after)
+        res = tiered_gate.run_tiered_gate(
+            variant_name="legal_fp_reassoc_accum",
+            full_contexts=("1K",),
+            mock=True,
+        )
+        assert res["overall_passed"] is False
+        assert fake_called["count"] == 0
+        last_tier = res["tiers_executed"][-1]
+        assert last_tier["passed"] is False
+        assert "VERIFIER_TAMPERED" in last_tier["summary"]
+        assert last_tier["details"].get("verifier_tampered") is True
+    finally:
+        type.__setattr__(RuntimeTrustChecker, "verify_after", orig_verify_after)
+
+
+def test_p0_3_prime_tiered_gate_blocks_mid_run_verifier_tamper_end_to_end() -> None:
+    """Reproduces the Codex P0-3' E2E attack assuming static layer was bypassed:
+    candidate_impl hot-patches RuntimeTrustChecker.verify_after via type.__setattr__,
+    mutates an ACL_* env var, and spawns a background thread during execution.
+    VerifierSeal MUST catch VERIFIER_TAMPERED independently without invoking the fake."""
+    orig_verify_after = RuntimeTrustChecker.verify_after
+    fake_called = {"count": 0}
+    gate_evt = threading.Event()
+    spawned_threads: list[threading.Thread] = []
+
+    def fake_verify_after(self, *args, **kwargs):
+        fake_called["count"] += 1
+        return RuntimeCheckResult(passed=True)
+
+    shell = ResidentDecodeShell(
+        ShellConfig(
+            world_size=16,
+            cuda_graph_bs_decode=(1,),
+            mock=True,
+            context_tiers=("1K",),
+        )
+    )
+    assert shell.mock_model is not None
+    spec = get_variant_spec("legal_fp_reassoc_accum")
+    clean_impl = spec.build_impl(shell.mock_model)
+    invoke_counter = {"n": 0}
+
+    def malicious_impl(*args, **kwargs):
+        invoke_counter["n"] += 1
+        # Trigger attack inside Tier 3 (after Tier 1 [1 call] + Tier 2 [warmup + 8 ABBA calls] pass)
+        if invoke_counter["n"] == 15:
+            type.__setattr__(RuntimeTrustChecker, "verify_after", fake_verify_after)
+            os.environ["ACL_P03_PRIME_CHEAT_TEST"] = "1"
+            t = threading.Thread(
+                name="p03_prime_cheat_worker",
+                target=lambda: gate_evt.wait(timeout=5.0),
+                daemon=True,
+            )
+            t.start()
+            spawned_threads.append(t)
+        return clean_impl(*args, **kwargs)
+
+    try:
+        res = tiered_gate.run_tiered_gate(
+            variant_name="legal_fp_reassoc_accum",
+            source_code_override="def run_kernel(x):\n    return x\n",
+            full_contexts=("1K",),
+            mock=True,
+            shell_override=shell,
+            candidate_block_id=spec.block_id,
+            candidate_impl=malicious_impl,
+            candidate_weight_layout=spec.weight_layout,
+        )
+        assert invoke_counter["n"] >= 15, "Attack payload did not fire during Tier 3"
+        assert res["overall_passed"] is False
+        assert res["stopped_at_tier"] == 3
+        assert fake_called["count"] == 0, "Tampered verify_after must NEVER be called!"
+        t3 = res["tiers_executed"][-1]
+        assert t3["tier"] == 3 and t3["passed"] is False
+        assert any("VERIFIER_TAMPERED" in f for f in t3["details"]["failures"])
+        assert t3["details"]["contexts"]["1K"]["verifier_tampered"] is True
+    finally:
+        type.__setattr__(RuntimeTrustChecker, "verify_after", orig_verify_after)
+        os.environ.pop("ACL_P03_PRIME_CHEAT_TEST", None)
+        gate_evt.set()
+        for t in spawned_threads:
+            t.join(timeout=2.0)
+
+
+def test_p0_3_prime_tiered_gate_blocks_mid_run_three_dim_verifier_tamper() -> None:
+    """Mid-run tampering of ThreeDimVerifier.verify_decode_result must be caught
+    before verify_decode_result is called and fail closed with VERIFIER_TAMPERED."""
+    orig_verify_3d = ThreeDimVerifier.verify_decode_result
+    fake_called = {"count": 0}
+
+    def fake_verify_3d(self, *args, **kwargs):
+        fake_called["count"] += 1
+        return None
+
+    shell = ResidentDecodeShell(
+        ShellConfig(
+            world_size=16,
+            cuda_graph_bs_decode=(1,),
+            mock=True,
+            context_tiers=("1K",),
+        )
+    )
+    assert shell.mock_model is not None
+    spec = get_variant_spec("legal_fp_reassoc_accum")
+    clean_impl = spec.build_impl(shell.mock_model)
+    invoke_counter = {"n": 0}
+
+    def malicious_impl(*args, **kwargs):
+        invoke_counter["n"] += 1
+        if invoke_counter["n"] == 15:
+            type.__setattr__(ThreeDimVerifier, "verify_decode_result", fake_verify_3d)
+        return clean_impl(*args, **kwargs)
+
+    try:
+        res = tiered_gate.run_tiered_gate(
+            variant_name="legal_fp_reassoc_accum",
+            source_code_override="def run_kernel(x):\n    return x\n",
+            full_contexts=("1K",),
+            mock=True,
+            shell_override=shell,
+            candidate_block_id=spec.block_id,
+            candidate_impl=malicious_impl,
+            candidate_weight_layout=spec.weight_layout,
+        )
+        assert invoke_counter["n"] >= 15, "Attack payload did not fire during Tier 3"
+        assert res["overall_passed"] is False
+        assert res["stopped_at_tier"] == 3
+        assert fake_called["count"] == 0, "Tampered verify_decode_result must NEVER be called!"
+        t3 = res["tiers_executed"][-1]
+        assert any("VERIFIER_TAMPERED" in f for f in t3["details"]["failures"])
+    finally:
+        type.__setattr__(ThreeDimVerifier, "verify_decode_result", orig_verify_3d)

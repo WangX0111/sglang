@@ -16,6 +16,8 @@ from .trust_check import (
     StaticTrustChecker,
     TrustCheckResult,
     TrustViolation,
+    VerifierIntegrityError,
+    VerifierSeal,
 )
 from .variant_zoo import (
     AdversarialCase,
@@ -38,6 +40,8 @@ __all__ = [
     "StaticTrustChecker",
     "TrustCheckResult",
     "TrustViolation",
+    "VerifierIntegrityError",
+    "VerifierSeal",
     "AdversarialCase",
     "VariantSpec",
     "get_adversarial_cases",
