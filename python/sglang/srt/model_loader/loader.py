@@ -4358,6 +4358,7 @@ def get_model_loader(
             LoadFormat.RUNAI_STREAMER,
             LoadFormat.REMOTE_INSTANCE,
             LoadFormat.IPC_CACHE,
+            LoadFormat.RFORK,
         )
     )
 
@@ -4454,5 +4455,10 @@ def get_model_loader(
             fallback_load_format=load_config.fallback_load_format,
             weight_cache_transport=load_config.weight_cache_transport,
         )
+
+    if load_config.load_format == LoadFormat.RFORK:
+        from sglang.srt.model_loader.rfork_loader import build_rfork_model_loader
+
+        return build_rfork_model_loader(load_config)
 
     return DefaultModelLoader(load_config)

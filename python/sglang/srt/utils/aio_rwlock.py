@@ -79,6 +79,27 @@ class RWLock:
         async with self._lock:
             return self._writer_active or self._readers > 0
 
+    async def wait_unlocked(self, timeout=None) -> bool:
+        """Wait until neither a writer nor any reader holds the lock.
+
+        Returns True when the lock becomes unlocked (or is already unlocked),
+        and False if *timeout* seconds elapse first.
+        """
+        async with self._lock:
+            if not self._writer_active and self._readers == 0:
+                return True
+            wait_coro = self._cond.wait_for(
+                lambda: not self._writer_active and self._readers == 0
+            )
+            if timeout is None:
+                await wait_coro
+                return True
+            try:
+                await asyncio.wait_for(wait_coro, timeout=timeout)
+                return True
+            except asyncio.TimeoutError:
+                return False
+
 
 class _ReaderLock:
     def __init__(self, rwlock: RWLock):

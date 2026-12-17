@@ -978,6 +978,11 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     """Serve an admitted generate request: `generate_request` after its
     contract check. A route that admits requests with its own parser calls
     this directly, so the body is not decoded and checked a second time."""
+    if _global_state.tokenizer_manager.should_reject_new_requests():
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail="Server generation is paused and rejecting new requests.",
+        )
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
     if obj.stream:

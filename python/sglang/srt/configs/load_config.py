@@ -49,6 +49,7 @@ class LoadFormat(str, enum.Enum):
     PRIVATE = "private"
     RUNAI_STREAMER = "runai_streamer"
     IPC_CACHE = "ipc_cache"
+    RFORK = "rfork"
 
 
 @dataclass
@@ -126,6 +127,11 @@ class LoadConfig:
     weight_cache_socket: Optional[str] = None  # Path to daemon socket (for client mode)
     weight_cache_transport: str = "auto"  # "auto", "torch_ipc", "vmm_fd"
     fallback_load_format: Union[str, "LoadFormat"] = LoadFormat.AUTO
+
+    # RFork warm-start options (Ascend NPU / local shared-memory fast-start)
+    rfork_seed_endpoint: Optional[str] = None
+    rfork_timeout_s: float = 5.0
+    rfork_fallback_load_format: Union[str, "LoadFormat"] = LoadFormat.AUTO
 
     # Runtime-only load group for InstantTensor and RunAI; None disables
     # collective loading. RunAI streams independently for stage-local groups.

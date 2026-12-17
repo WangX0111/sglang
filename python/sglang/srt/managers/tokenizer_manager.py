@@ -928,6 +928,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Return whether this server should receive new requests."""
         return not self.is_pause and self.is_healthy()
 
+    def should_reject_new_requests(self) -> bool:
+        """Return whether new requests should be rejected immediately with 503."""
+        return self.is_pause and self.reject_new_requests_on_pause
+
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
         # Request logging
@@ -971,6 +975,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_expected_workers = self.elastic_worker_count
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
+        self.reject_new_requests_on_pause = False
         self.is_pause_cond = asyncio.Condition()
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
@@ -1179,7 +1184,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
             async with self.is_pause_cond:
-                await self.is_pause_cond.wait_for(lambda: not self.is_pause)
+                while self.is_pause:
+                    if self.reject_new_requests_on_pause:
+                        raise fastapi.HTTPException(
+                            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                            detail="Server generation is paused and rejecting new requests.",
+                        )
+                    await self.is_pause_cond.wait()
                 for state in request_states.values():
                     state.waiting_at_pause_gate = False
 
@@ -3161,26 +3172,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # (router also handles forwarding to scheduler for non-abort modes)
             await self._pause_continue_through_router(obj)
             if obj.mode == "abort":
-                # Abort polling: only the originator checks its own lock state
+                # Drain in-flight requests on the originator
                 await self._abort_all_until_unlocked()
             return
 
         async with self.is_pause_cond:
             self.is_pause = True
+            self.reject_new_requests_on_pause = obj.reject_new_requests
+            if obj.reject_new_requests:
+                # Wake any requests already waiting at the pause gate so they
+                # fail fast with 503 instead of hanging.
+                self.is_pause_cond.notify_all()
             if obj.mode != "abort":
                 await self._async_dispatch_to_scheduler(obj)
-            else:
-                await self._abort_all_until_unlocked()
+        # Release is_pause_cond before draining so incoming requests see
+        # reject_new_requests_on_pause immediately rather than blocking on drain.
+        if obj.mode == "abort":
+            await self._abort_all_until_unlocked()
 
     async def _abort_all_until_unlocked(self):
-        # we are using the model_update_lock to check if there is still on-going requests.
+        # Use model_update_lock to detect when all in-flight requests have drained.
+        # Event-driven wait wakes immediately once the last reader releases instead
+        # of sleeping a full 1.0s poll interval, while still re-issuing abort_all
+        # every 1.0s as a safety net for requests racing into the scheduler.
         while True:
-            # TODO: maybe make it async instead of fire-and-forget
             self.abort_request(abort_all=True)
-            is_locked = await self.model_update_lock.is_locked()
-            if not is_locked:
+            if await self.model_update_lock.wait_unlocked(timeout=1.0):
                 break
-            await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
         if self.tokenizer_ipc_name is not None:
@@ -3189,6 +3207,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         async with self.is_pause_cond:
             self.is_pause = False
+            self.reject_new_requests_on_pause = False
             await self._async_dispatch_to_scheduler(obj)
             self.is_pause_cond.notify_all()
 
@@ -3210,8 +3229,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         async with self.is_pause_cond:
             if obj.is_pause:
                 self.is_pause = True
+                self.reject_new_requests_on_pause = obj.reject_new_requests
+                if obj.reject_new_requests:
+                    self.is_pause_cond.notify_all()
             else:
                 self.is_pause = False
+                self.reject_new_requests_on_pause = False
                 self.is_pause_cond.notify_all()
 
         # Resolve the pending future if this worker initiated the pause/continue

@@ -2209,6 +2209,9 @@ class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
 
     mode: Literal["abort", "retract", "in_place"] = "abort"
+    # When True, new requests arriving while paused are immediately rejected
+    # with HTTP 503 instead of blocking at the pause gate (for gateway failover).
+    reject_new_requests: bool = False
 
 
 class ContinueGenerationReqInput(BaseReq, kw_only=True):
@@ -2230,6 +2233,7 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 
     is_pause: bool
+    reject_new_requests: bool = False
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
