@@ -7,13 +7,18 @@
 set -euo pipefail
 
 # --- 1. Ascend CANN & ATB Toolkits ---
+# Wrap with set +u / set -u because CANN 9.2 set_env.sh references unbound ZSH_VERSION / $1
 if [ -f "/usr/local/Ascend/ascend-toolkit/set_env.sh" ]; then
+  set +u
   # shellcheck disable=SC1091
   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  set -u
 fi
 if [ -f "/usr/local/Ascend/nnal/atb/set_env.sh" ]; then
+  set +u
   # shellcheck disable=SC1091
   source /usr/local/Ascend/nnal/atb/set_env.sh
+  set -u
 fi
 
 # --- 2. Atlas 800T A3 Single-Node 8 Cards = 16 Dies Topology ---
@@ -34,6 +39,7 @@ mkdir -p "${TRITON_CACHE_DIR}"
 
 # --- 4. DeepSeek-V4.1-Flash A3 Runtime & Memory Flags (aligned with SGLang 5cd87a12) ---
 export PYTHONUNBUFFERED="1"
+export MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.75}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export STREAMS_PER_DEVICE="${STREAMS_PER_DEVICE:-32}"
 export INF_NAN_MODE_FORCE_DISABLE="${INF_NAN_MODE_FORCE_DISABLE:-1}"

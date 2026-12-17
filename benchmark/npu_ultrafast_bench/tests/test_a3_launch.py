@@ -23,6 +23,27 @@ def test_env_a3_16die_script_required_flags() -> None:
     assert "--enable-superkernel" not in text
 
 
+def test_env_a3_16die_set_env_unbound_guard_and_mem_fraction_default() -> None:
+    """Regression test: CANN 9.2 set_env.sh requires set +u/set -u and DSV4.1 Engram defaults to 0.75."""
+    env_text = (LAUNCH_DIR / "env_a3_16die.sh").read_text(encoding="utf-8")
+    lines = [line.strip() for line in env_text.splitlines()]
+
+    for target in (
+        "source /usr/local/Ascend/ascend-toolkit/set_env.sh",
+        "source /usr/local/Ascend/nnal/atb/set_env.sh",
+    ):
+        idx = lines.index(target)
+        before_window = lines[max(0, idx - 3) : idx]
+        after_window = lines[idx + 1 : min(len(lines), idx + 3)]
+        assert "set +u" in before_window, f"Missing 'set +u' guard before {target}"
+        assert "set -u" in after_window, f"Missing 'set -u' restore after {target}"
+
+    assert 'export MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.75}"' in env_text
+
+    launch_text = (LAUNCH_DIR / "launch_a3_16die_dsv41.sh").read_text(encoding="utf-8")
+    assert 'MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.75}"' in launch_text
+
+
 def test_launch_a3_16die_dsv41_script_flags_and_no_hardcoded_secrets() -> None:
     text = (LAUNCH_DIR / "launch_a3_16die_dsv41.sh").read_text(encoding="utf-8")
     active_lines = "\n".join(
