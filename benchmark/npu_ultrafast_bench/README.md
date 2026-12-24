@@ -22,7 +22,7 @@
    - `resident_ab.py`: Resident weight-no-reload ABBA A/B engine (`--mock` locally; `NPU_HARDWARE_REQUIRED` fast-fail unless attached to a live A3 `ModelRunner`).
    - `tiered_gate.py`: 4-tier early-stop qualification gate (Tier 0 static trust + AST/compile -> Tier 1 single-block FP32 Golden + dead-hook check -> Tier 2 quick E2E ABBA speedup -> Tier 3 full `1K/8K/32K/128K` + slowest-rank + independent proxy call count + 3D verification + post-warmup runtime trust + A3 SOL redline).
    - `npu_queue.py`: Cross-platform file-locked async job queue (`submit` / `status` / `wait` / `logs` / `cancel` / `run-next` / `reap`) with PID liveness reaping, exclusive `--device-group` locks (`a3_16die` default), and process-group/tree termination.
-   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` (`utf-8-sig`/fallback encodings, `aicore_time(us)`/`aiv_time(us)` support, `--steps` per-step normalization, separate `unclassified` bucket, separated intra-op pipe utilization vs inter-op `pipe_bubble`) and computes Atlas 800T A3 16-Die theoretical HBM+comm SOL lower bound.
+   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` (`utf-8-sig`/fallback encodings, `aicore_time(us)`/`aiv_time(us)` support, `--steps` per-step normalization) and computes Atlas 800T A3 16-Die theoretical HBM+comm SOL lower bound. Real-trace accounting: (a) **HCCL dedup** removes duplicate `AivKernel` execution rows that share `(Device_id, Task Start Time(us), Task Duration(us), OP Type)` with an `hcom_*` summary row, keeping one count per collective (`dedup` JSON stats); (b) communication rows (`Task Type=COMMUNICATION/HCCL` or `hcom_*`) are split into a separate `comm` bucket (`comm_breakdown` by collective) so `KD` holds only real norm/residual compute; (c) DSpark draft layers/head on a secondary decode stream are isolated to `KDH` (`draft_stream_detection`), LM head/vocab matmuls map to `KH`, and sampler/verify glue maps to `KT`; (d) remaining `unclassified` ops are decomposed into auditable families (`matmul`, `mhc`, `attention_glue`, `vector_glue`, `cpu_glue`, `other`) in `unclassified_breakdown`; (e) intra-op pipe numerators exclude communication rows and `pipe_utilization_denominator_us` is `compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us` (kept separate from inter-op `pipe_bubble`). `share_pct` is relative to deduped total op duration; `share_of_compute_pct` (blocks, `null` for `comm`) is relative to compute-only duration.
 
 3. **`verifier/`** — 3D FP32-Golden accuracy gate, hardened static/runtime anti-cheat, and built-in **NPU Kernel Variant Zoo**:
    - `metrics.py`: 3-dimensional FP32-Golden verification (fail-closed on missing/empty/mismatched block outputs, logprobs, or accept lengths).
@@ -30,7 +30,7 @@
    - `variant_zoo.py`: 4 must-PASS legal variants + 4 must-FAIL illegal shortcuts + 6 adversarial anti-cheat test cases.
 
 4. **`a3_launch/`** — Atlas 800T A3 16-Die launch scripts & reserved 2-node 1P1D templates:
-   - `env_a3_16die.sh`, `launch_a3_16die_dsv41.sh` (with DSpark speculative decoding flags aligned to upstream A3 1P1D test), `run_snapshot_and_ab.sh` (never silently falls back to mock CSV in `BENCH_MODE=npu`)
+   - `env_a3_16die.sh`, `launch_a3_16die_dsv41.sh` (defaults aligned to the validated 1017-w4a8 single-node 16-Die run: `MEM_FRACTION_STATIC=0.85`, `HCCL_BUFFSIZE=200`, `DEEPEP_HCCL_BUFFSIZE=256`, `--moe-a2a-backend ascend_ops`, `--tp-size 16 --attn-dp-size 8`, `--watchdog-timeout 9000`, DSpark block 3 / 4 draft tokens, decode graph buckets `1 2 4 8 10 12`, post4 image default via `SGLANG_IMAGE`), `run_snapshot_and_ab.sh` (never silently falls back to mock CSV in `BENCH_MODE=npu`)
    - `templates/1p1d_a3_ascend_disagg.yaml` + `templates/render_1p1d_launch.py` + `templates/launch_1p1d_prefill_decode.sh` (single-source YAML-driven launcher with zero config drift)
 
 ---
@@ -128,11 +128,13 @@ BENCH_MODE=mock bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab
    ```
 2. **Launch Single-Node 16-Die DeepSeek-V4.1-Flash Server (with DSpark Speculative Decoding)**:
    ```bash
-   export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-W8A8
+   export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
    export PORT=30000
+   # Optional: required only for /start_profile, /stop_profile admin endpoints.
+   export SGLANG_ADMIN_API_KEY=<admin-key>
    bash benchmark/npu_ultrafast_bench/a3_launch/launch_a3_16die_dsv41.sh
    ```
-   *(Use `DRY_RUN=1` to inspect the resolved launch command; set `ENABLE_DSPARK_SPEC=0` to disable DSpark.)*
+   *(Use `DRY_RUN=1` to inspect the resolved launch command; set `ENABLE_DSPARK_SPEC=0` to disable DSpark. The launcher defaults to `SGLANG_IMAGE=quay.io/ascend/sglang:cann9.2.0-a3-B069.post4`, which ships `sgl-kernel-npu 2026.11.0.post4`; the launch script defaults to `TP_SIZE=16`, `ATTN_DP_SIZE=8`, `MOE_A2A_BACKEND=ascend_ops`, `MEM_FRACTION_STATIC=0.85`, `HCCL_BUFFSIZE=200`, `DEEPEP_HCCL_BUFFSIZE=256`, `WATCHDOG_TIMEOUT=9000`, DSpark block size 3 / 4 draft tokens. Inside the container leave `ASCEND_RT_VISIBLE_DEVICES` unset (or 0-15): setting 0..7 exposes only 8 torch_npu devices. The 2048 HCCL buffer sizes previously caused HCCL module allocation OOM on the 492 GB checkpoint; see comments in `env_a3_16die.sh`.)*
 3. **Attach Live A3 `ModelRunner` in Python (Resident Hot-Swap Driver Contract)**:
    ```python
    from benchmark.npu_ultrafast_bench.frozen_shell.runtime import ResidentDecodeShell, ShellConfig
@@ -150,6 +152,7 @@ BENCH_MODE=mock bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab
    python3 -m benchmark.npu_ultrafast_bench.dev.msprof_sol \
      --csv /path/to/msprof/op_summary.csv --mode npu --steps 10 --context 8K --num-dies 16
    ```
+   *(`num_ops` counts deduplicated operators; `num_ops_raw`, `dedup`, `comm_breakdown`, `unclassified_breakdown`, and `draft_stream_detection` expose the accounting basis. `share_pct` uses deduped total duration; pipe utilization uses `compute_busy_us` and excludes communication rows.)*
 5. **Reserved 2-Node 1P1D Extension (`--disaggregation-transfer-backend ascend`)**:
    - Single source of truth: `a3_launch/templates/1p1d_a3_ascend_disagg.yaml` (parsed directly by `render_1p1d_launch.py` inside `launch_1p1d_prefill_decode.sh`).
    - Set `ASCEND_MF_STORE_URL=tcp://<PREFILL_IP>:24680` and `ASCEND_MF_TRANSFER_PROTOCOL=sdma` (intra-supernode) or `device_rdma` (cross-node).

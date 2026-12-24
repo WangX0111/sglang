@@ -23,8 +23,8 @@ def test_env_a3_16die_script_required_flags() -> None:
     assert "--enable-superkernel" not in text
 
 
-def test_env_a3_16die_set_env_unbound_guard_and_mem_fraction_default() -> None:
-    """Regression test: CANN 9.2 set_env.sh requires set +u/set -u and DSV4.1 Engram defaults to 0.75."""
+def test_env_a3_16die_set_env_unbound_guard_and_validated_defaults() -> None:
+    """Regression test: CANN 9.2 set_env.sh needs set +u, and defaults match the validated 16-Die run."""
     env_text = (LAUNCH_DIR / "env_a3_16die.sh").read_text(encoding="utf-8")
     lines = [line.strip() for line in env_text.splitlines()]
 
@@ -38,10 +38,20 @@ def test_env_a3_16die_set_env_unbound_guard_and_mem_fraction_default() -> None:
         assert "set +u" in before_window, f"Missing 'set +u' guard before {target}"
         assert "set -u" in after_window, f"Missing 'set -u' restore after {target}"
 
-    assert 'export MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.75}"' in env_text
+    assert 'export MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.85}"' in env_text
+    assert 'export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-200}"' in env_text
+    assert 'export DEEPEP_HCCL_BUFFSIZE="${DEEPEP_HCCL_BUFFSIZE:-256}"' in env_text
+    # Document why 2048 was rejected (HCCL module allocation OOM on the 492 GB checkpoint).
+    assert "HcclAllocComResourceByTiling" in env_text
+    assert "HcclReduceScatter" in env_text
+    assert 'export SGLANG_NPU_USE_MLAPO="${SGLANG_NPU_USE_MLAPO:-0}"' in env_text
+    assert 'export SGLANG_USE_FIA_NZ="${SGLANG_USE_FIA_NZ:-0}"' in env_text
+    assert 'export SGLANG_OPT_FUSE_WQA_WKV="${SGLANG_OPT_FUSE_WQA_WKV:-0}"' in env_text
+    assert 'export CUDA_GRAPH_BS_DECODE="${CUDA_GRAPH_BS_DECODE:-1 2 4 8 10 12}"' in env_text
+    assert "leave ASCEND_RT_VISIBLE_DEVICES unset" in env_text
 
     launch_text = (LAUNCH_DIR / "launch_a3_16die_dsv41.sh").read_text(encoding="utf-8")
-    assert 'MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.75}"' in launch_text
+    assert 'MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.85}"' in launch_text
 
 
 def test_launch_a3_16die_dsv41_script_flags_and_no_hardcoded_secrets() -> None:
@@ -52,12 +62,31 @@ def test_launch_a3_16die_dsv41_script_flags_and_no_hardcoded_secrets() -> None:
     assert "MODEL_PATH" in active_lines
     assert "--device npu" in active_lines
     assert '--tp-size "${TP_SIZE}"' in active_lines
+    assert '--attn-dp-size "${ATTN_DP_SIZE}"' in active_lines
+    assert 'ATTN_DP_SIZE="${ATTN_DP_SIZE:-8}"' in active_lines
+    assert '--moe-a2a-backend "${MOE_A2A_BACKEND}"' in active_lines
+    assert 'MOE_A2A_BACKEND="${MOE_A2A_BACKEND:-ascend_ops}"' in active_lines
+    assert "--moe-ascend-ops-config" in active_lines
+    assert "--language-model-only" in active_lines
+    assert '--json-model-override-args "${JSON_MODEL_OVERRIDE_ARGS}"' in active_lines
+    assert "DeepseekV4ForCausalLM" in active_lines
+    assert 'quantization_config' in active_lines and 'null' in active_lines
+    assert "--watchdog-timeout" in active_lines
+    assert 'WATCHDOG_TIMEOUT="${WATCHDOG_TIMEOUT:-9000}"' in active_lines
+    assert 'deepep' not in active_lines.lower()
+    assert '--moe-a2a-backend "${MOE_A2A_BACKEND}"' in active_lines
     assert "--disable-radix-cache" in active_lines
     assert "--cuda-graph-bs-decode" in active_lines
+    assert 'CUDA_GRAPH_BS_DECODE="${CUDA_GRAPH_BS_DECODE:-1 2 4 8 10 12}"' in active_lines
     assert "--attention-backend" in active_lines
     assert "--enable-torch-compile" not in active_lines
     assert "--enable-superkernel" not in text
-    # Ensure no hardcoded private Windows/home weights path
+    # Admin API key is read from the environment, never hardcoded.
+    assert "SGLANG_ADMIN_API_KEY" in active_lines
+    assert '--admin-api-key "${SGLANG_ADMIN_API_KEY}"' in active_lines
+    assert "export SGLANG_ADMIN_API_KEY=" not in active_lines
+    # Validated image default documented; no hardcoded private paths / hostnames.
+    assert "quay.io/ascend/sglang:cann9.2.0-a3-B069.post4" in text
     assert "C:/Users" not in text
     assert "C:\\Users" not in text
 
@@ -104,12 +133,11 @@ def test_p1_6_launch_script_includes_dspark_speculative_args() -> None:
     assert "--speculative-algorithm" in text
     assert "DSPARK" in text
     assert "--speculative-draft-model-path" in text
-    assert "--speculative-draft-attention-backend" in text
-    assert "ascend" in text
-    assert "--speculative-num-draft-tokens" in text
-    assert "6" in text
-    assert "--speculative-dspark-block-size" in text
-    assert "5" in text
+    assert 'SPECULATIVE_DRAFT_MODEL_QUANTIZATION="${SPECULATIVE_DRAFT_MODEL_QUANTIZATION:-modelslim}"' in text
+    assert '--speculative-num-draft-tokens "${SPECULATIVE_NUM_DRAFT_TOKENS}"' in text
+    assert 'SPECULATIVE_NUM_DRAFT_TOKENS="${SPECULATIVE_NUM_DRAFT_TOKENS:-4}"' in text
+    assert '--speculative-dspark-block-size "${SPECULATIVE_DSPARK_BLOCK_SIZE}"' in text
+    assert 'SPECULATIVE_DSPARK_BLOCK_SIZE="${SPECULATIVE_DSPARK_BLOCK_SIZE:-3}"' in text
 
 
 def test_p1_7_1p1d_yaml_and_launcher_stay_in_sync_without_drift() -> None:
@@ -175,3 +203,19 @@ def test_readme_documents_mock_vs_a3_hardware_boundary() -> None:
     assert "NPU_HARDWARE_REQUIRED" in readme
     assert "approvable" in readme
     assert "Pending Real Atlas 800T A3" in readme
+
+
+def test_a3_launch_shell_scripts_are_lf_and_bash_syntax_valid() -> None:
+    import os
+    import shutil
+    import subprocess
+
+    scripts = sorted(LAUNCH_DIR.rglob("*.sh"))
+    assert len(scripts) >= 4
+    for script in scripts:
+        data = script.read_bytes()
+        assert b"\r" not in data, f"{script} must use LF line endings"
+        # On Windows a bare "bash" may resolve to the WSL launcher stub rather
+        # than a POSIX shell; syntax is checked in CI/Linux environments.
+        if os.name != "nt" and shutil.which("bash"):
+            subprocess.run(["bash", "-n", str(script)], check=True)

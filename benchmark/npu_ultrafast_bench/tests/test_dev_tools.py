@@ -283,9 +283,12 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
     assert summary["approvable"] is False
     assert summary["num_ops"] >= 15
     assert set(summary["block_breakdown"].keys()) == {b.value for b in BlockId} | {
-        msprof_sol.UNCLASSIFIED_BUCKET
+        msprof_sol.UNCLASSIFIED_BUCKET,
+        msprof_sol.COMM_BUCKET,
     }
     assert summary["block_breakdown"][msprof_sol.UNCLASSIFIED_BUCKET]["op_count"] == 0
+    assert summary["block_breakdown"][msprof_sol.COMM_BUCKET]["duration_us"] > 0.0
+    assert summary["dedup"]["duplicate_rows_removed"] == 0
     # Every block in the mock DSV4.1-Flash CSV has positive duration
     for bid in BlockId:
         assert summary["block_breakdown"][bid.value]["duration_us"] > 0.0
@@ -313,6 +316,367 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
     assert "Atlas 800T A3 (16 Dies)" in md
     assert "AIC (Cube Compute)" in md
     assert "MTE2" in md and "MTE3" in md and "HCCL" in md
+
+
+# ---------------------------------------------------------------------------
+# msprof_sol corrected accounting: HCCL dedup, comm/compute split, draft/LM-head
+# ---------------------------------------------------------------------------
+
+
+def _write_synthetic_op_summary(path: Path, op_rows: list) -> None:
+    header = (
+        "Device_id,Task ID,Stream ID,Op Name,OP Type,Task Type,Task Start Time(us),"
+        "Task Duration(us),Task Wait Time(us),aicore_time(us),aiv_time(us),"
+        "aic_mac_ratio,aiv_vec_ratio,aic_mte2_ratio,aiv_mte2_ratio,"
+        "aic_mte3_ratio,aiv_mte3_ratio,Output Shapes"
+    )
+    lines = [header]
+    for r in op_rows:
+        lines.append(
+            ",".join(
+                [
+                    str(r.get("device", "0")),
+                    str(r.get("task_id", "N/A")),
+                    str(r.get("stream", "83")),
+                    str(r["name"]),
+                    str(r["op_type"]),
+                    str(r["task_type"]),
+                    str(r["start"]),
+                    str(r["duration"]),
+                    str(r.get("wait", 0.0)),
+                    str(r.get("aicore_time", "")),
+                    str(r.get("aiv_time", "")),
+                    str(r.get("aic_mac_ratio", 0.0)),
+                    str(r.get("aiv_vec_ratio", 0.0)),
+                    str(r.get("aic_mte2_ratio", 0.0)),
+                    str(r.get("aiv_mte2_ratio", 0.0)),
+                    str(r.get("aic_mte3_ratio", 0.0)),
+                    str(r.get("aiv_mte3_ratio", 0.0)),
+                    str(r.get("output_shapes", "")),
+                ]
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_msprof_sol_hccl_dedup_comm_split_and_pipe_scope(tmp_path: Path) -> None:
+    csv_path = tmp_path / "synthetic_dedup.csv"
+    _write_synthetic_op_summary(
+        csv_path,
+        [
+            {
+                "stream": "N/A",
+                "name": "hcom_allReduce__0_1",
+                "op_type": "hcom_allReduce_",
+                "task_type": "COMMUNICATION",
+                "start": 1000,
+                "duration": 1000,
+            },
+            {
+                # Duplicate execution row for the same collective (must be dropped).
+                "stream": "82",
+                "name": "AivKernel",
+                "op_type": "hcom_allReduce_",
+                "task_type": "COMMUNICATION",
+                "start": 1000,
+                "duration": 1000,
+                "aiv_time": 950,
+                "aiv_mte2_ratio": 0.9,
+            },
+            {
+                "stream": "N/A",
+                "name": "hcom_reduceScatter__1_1",
+                "op_type": "hcom_reduceScatter_",
+                "task_type": "COMMUNICATION",
+                "start": 2500,
+                "duration": 100,
+            },
+            {
+                "stream": "83",
+                "name": "RmsNorm",
+                "op_type": "RmsNorm",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2000,
+                "duration": 200,
+                "aiv_time": 150,
+                "aiv_vec_ratio": 0.5,
+                "aiv_mte2_ratio": 0.2,
+                "aiv_mte3_ratio": 0.1,
+            },
+            {
+                "stream": "83",
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 2300,
+                "duration": 300,
+                "aicore_time": 300,
+                "aic_mac_ratio": 0.5,
+                "aic_mte2_ratio": 0.4,
+                "aic_mte3_ratio": 0.1,
+                "output_shapes": '"4,25600"',
+            },
+        ],
+    )
+    summary = msprof_sol.analyze_op_summary_csv(csv_path, context_tier="8K", steps=1, mode="npu")
+
+    assert summary["num_ops_raw"] == 5
+    assert summary["num_ops"] == 4
+    dedup = summary["dedup"]
+    assert dedup["duplicate_rows_removed"] == 1
+    assert dedup["duplicate_groups_removed"] == 1
+    assert dedup["duration_before_us"] == 2600.0
+    assert dedup["duration_after_us"] == 1600.0
+    assert dedup["duration_removed_us"] == 1000.0
+    assert summary["total_op_duration_us"] == 1600.0
+    assert summary["comm_duration_us"] == 1100.0
+    assert summary["compute_duration_us"] == 500.0
+
+    # HCCL rows are removed from compute blocks; KD keeps only the real norm.
+    bd = summary["block_breakdown"]
+    assert bd["KD"]["op_count"] == 1 and bd["KD"]["duration_us"] == 200.0
+    assert bd[msprof_sol.COMM_BUCKET]["op_count"] == 2
+    assert bd[msprof_sol.COMM_BUCKET]["duration_us"] == 1100.0
+    assert bd[msprof_sol.COMM_BUCKET]["share_of_compute_pct"] is None
+    assert bd["unclassified"]["duration_us"] == 300.0
+    assert summary["comm_breakdown"]["by_collective"]["hcom_allReduce_"]["op_count"] == 1
+    assert summary["comm_breakdown"]["by_collective"]["hcom_reduceScatter_"]["duration_us"] == 100.0
+
+    # The duplicate AivKernel's 950 us aiv_time / 0.9 MTE2 ratio must not leak in.
+    hw = summary["hardware_breakdown"]
+    assert hw["pipe_utilization_denominator_us"] == 400.0
+    assert hw["aic_active_us"] == 150.0
+    assert hw["aiv_active_us"] == 75.0
+    assert hw["mte2_active_us"] == 150.0
+    assert hw["mte3_active_us"] == 45.0
+    assert hw["intra_op_pipe_util_pct"]["aic_pct"] == 37.5
+    assert hw["intra_op_pipe_util_pct"]["mte2_pct"] == 37.5
+    assert hw["hccl_total_us"] == 1100.0
+
+
+def test_msprof_sol_draft_stream_lm_head_and_unclassified_families(tmp_path: Path) -> None:
+    csv_path = tmp_path / "synthetic_classify.csv"
+    rows = []
+    # Dominant target stream carries 16 layer-core ops; draft stream carries 4 (<=25%).
+    for i in range(16):
+        rows.append(
+            {
+                "stream": "83",
+                "name": "SparseFlashMla",
+                "op_type": "SparseFlashMla",
+                "task_type": "MIX_AIC",
+                "start": 1000 + i * 10,
+                "duration": 10,
+                "aicore_time": 8,
+                "aiv_time": 6,
+            }
+        )
+    rows.extend(
+        [
+            {
+                "stream": "77",
+                "name": "SparseFlashMla",
+                "op_type": "SparseFlashMla",
+                "task_type": "MIX_AIC",
+                "start": 2000,
+                "duration": 20,
+                "aicore_time": 15,
+                "aiv_time": 10,
+            },
+            {
+                "stream": "77",
+                "name": "aclnnGroupedMatmulWeightNz_GroupedMatmul_GroupedMatmul",
+                "op_type": "GroupedMatmul",
+                "task_type": "MIX_AIC",
+                "start": 2020,
+                "duration": 25,
+                "aicore_time": 20,
+                "aiv_time": 12,
+            },
+            {
+                "stream": "77",
+                "name": "aclnnMoeGatingTopK_MoeGatingTopK_MoeGatingTopK",
+                "op_type": "MoeGatingTopK",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2045,
+                "duration": 15,
+                "aiv_time": 10,
+            },
+            {
+                "stream": "77",
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 2060,
+                "duration": 50,
+                "aicore_time": 40,
+                "output_shapes": '"6,64640"',
+            },
+            {
+                "stream": "83",
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 2200,
+                "duration": 100,
+                "aicore_time": 80,
+                "output_shapes": '"4,64640"',
+            },
+            {
+                "stream": "45",
+                "name": "_row_argmax_kernel",
+                "op_type": "_row_argmax_kernel",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2300,
+                "duration": 20,
+                "aiv_time": 10,
+            },
+            {
+                "stream": "45",
+                "name": "_markov_sample_partial_kernel",
+                "op_type": "_markov_sample_partial_kernel",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2320,
+                "duration": 30,
+                "aiv_time": 15,
+            },
+            {
+                "stream": "83",
+                "name": "aclnnSglMhcPreSinkhornV2_MhcPreSinkhornV2AiCore_MhcPreSinkhornV2",
+                "op_type": "MhcPreSinkhornV2",
+                "task_type": "MIX_AIC",
+                "start": 2400,
+                "duration": 40,
+                "aicore_time": 30,
+                "aiv_time": 20,
+            },
+            {
+                "stream": "83",
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 2440,
+                "duration": 60,
+                "aicore_time": 50,
+                "output_shapes": '"4,25600"',
+            },
+            {
+                "stream": "83",
+                "name": "InplacePartialRotaryMul",
+                "op_type": "InplacePartialRotaryMul",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2500,
+                "duration": 25,
+                "aiv_time": 20,
+            },
+            {
+                "stream": "83",
+                "name": "aclnnInplaceCopy_CastAiCore_Cast",
+                "op_type": "Cast",
+                "task_type": "AI_VECTOR_CORE",
+                "start": 2525,
+                "duration": 15,
+                "aiv_time": 10,
+            },
+            {
+                "stream": "83",
+                "name": "aclnnCumsum_CumsumAiCpu_Cumsum",
+                "op_type": "Cumsum",
+                "task_type": "AI_CPU",
+                "start": 2540,
+                "duration": 12,
+            },
+        ]
+    )
+    _write_synthetic_op_summary(csv_path, rows)
+    summary = msprof_sol.analyze_op_summary_csv(csv_path, context_tier="8K", steps=1, mode="npu")
+    bd = summary["block_breakdown"]
+
+    assert summary["draft_stream_detection"]["main_stream"] == "83"
+    assert summary["draft_stream_detection"]["draft_streams"] == ["77"]
+
+    # KA keeps only the 16 target-stream Attention ops; draft stream -> KDH.
+    assert bd["KA"]["op_count"] == 16
+    assert bd["KA"]["duration_us"] == 160.0
+    # Draft stream: 3 core ops (20+25+15) + draft LM head (50) + markov (30) = 140 us.
+    assert bd["KDH"]["op_count"] == 5
+    assert bd["KDH"]["duration_us"] == 140.0
+    # Target LM head is the only KH op; draft LM head stayed in KDH.
+    assert bd["KH"]["op_count"] == 1
+    assert bd["KH"]["duration_us"] == 100.0
+    # argmax is sampler/verify (KT); markov sampling stayed in KDH.
+    assert bd["KT"]["op_count"] == 1
+    assert bd["KT"]["duration_us"] == 20.0
+    assert bd["KE"]["op_count"] == 0
+    assert bd["KM"]["op_count"] == 0
+
+    families = summary["unclassified_breakdown"]["families"]
+    assert families["mhc"]["op_count"] == 1 and families["mhc"]["duration_us"] == 40.0
+    assert families["matmul"]["op_count"] == 1 and families["matmul"]["duration_us"] == 60.0
+    assert families["attention_glue"]["duration_us"] == 25.0
+    assert families["vector_glue"]["duration_us"] == 15.0
+    assert families["cpu_glue"]["duration_us"] == 12.0
+    assert summary["unclassified_breakdown"]["duration_us"] == 152.0
+
+
+def test_msprof_sol_prefill_like_single_stream_has_no_draft_or_comm_double_count(tmp_path: Path) -> None:
+    csv_path = tmp_path / "synthetic_prefill.csv"
+    _write_synthetic_op_summary(
+        csv_path,
+        [
+            {
+                "stream": "N/A",
+                "name": "hcom_alltoallv__0_1",
+                "op_type": "hcom_alltoallv_",
+                "task_type": "COMMUNICATION",
+                "start": 1000,
+                "duration": 500,
+            },
+            {
+                "stream": "43",
+                "name": "AivKernel",
+                "op_type": "hcom_alltoallv_",
+                "task_type": "COMMUNICATION",
+                "start": 1000,
+                "duration": 500,
+                "aiv_time": 400,
+                "aiv_mte2_ratio": 0.8,
+            },
+            {
+                "stream": "45",
+                "name": "SparseFlashMla",
+                "op_type": "SparseFlashMla",
+                "task_type": "MIX_AIC",
+                "start": 1600,
+                "duration": 100,
+                "aicore_time": 80,
+                "aiv_time": 60,
+            },
+            {
+                "stream": "45",
+                "name": "aclnnMatmulWeightNz_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 1700,
+                "duration": 50,
+                "aicore_time": 40,
+                "output_shapes": '"1,64640"',
+            },
+        ],
+    )
+    summary = msprof_sol.analyze_op_summary_csv(csv_path, context_tier="8K", steps=1, mode="npu")
+    assert summary["dedup"]["duplicate_rows_removed"] == 1
+    assert summary["dedup"]["duration_before_us"] == 1150.0
+    assert summary["dedup"]["duration_after_us"] == 650.0
+    assert summary["draft_stream_detection"]["draft_streams"] == []
+    assert summary["block_breakdown"]["KDH"]["op_count"] == 0
+    assert summary["block_breakdown"]["KA"]["op_count"] == 1
+    assert summary["block_breakdown"]["KH"]["op_count"] == 1
+    assert summary["comm_duration_us"] == 500.0
+    assert summary["compute_duration_us"] == 150.0
+    # Comm AivKernel mte2 (400 * 0.8 = 320 us) must be excluded from pipe stats.
+    hw = summary["hardware_breakdown"]
+    assert hw["mte2_active_us"] < 100.0
 
 
 # ---------------------------------------------------------------------------

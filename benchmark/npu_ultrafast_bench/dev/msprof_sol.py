@@ -3,19 +3,29 @@
 Parses Ascend CANN ``msprof`` ``op_summary.csv`` traces and produces structured
 JSON + Markdown reports containing:
   1. Per-Block (``KI``, ``KD``, ``KDH``, ``KE``, ``KA``, ``KM``, ``KH``, ``KT``)
-     time breakdown and percentage shares;
+     compute time breakdown plus a separate ``comm`` bucket (HCCL collectives),
+     and an ``unclassified`` bucket with operator-family decomposition;
   2. Hardware execution breakdown: AIC (Cube), AIV (Vector), MTE2 (load),
      MTE3 (store), Pipe Bubble (wait/inter-op gap), and HCCL wait duration;
+     intra-op pipe numerators exclude communication rows;
   3. Atlas 800T A3 (8 cards x 2 Dies = 16 Dies) theoretical HBM bandwidth &
      communication Speed-of-Light (SOL) lower bound with explicit configurable
      assumptions.
+
+Dedup contract: real CANN traces emit a communication collective twice -- once
+as an ``hcom_*`` summary row (``Stream ID=N/A``) and once as an ``AivKernel``
+execution row with the same ``(Device_id, Task Start Time(us),
+Task Duration(us), OP Type)``. The parser keeps the ``hcom_*`` summary row and
+drops the duplicate ``AivKernel`` row so each collective is counted once.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -145,18 +155,228 @@ def compute_a3_sol_lower_bound(
     )
 
 
+COMM_BUCKET = "comm"
 UNCLASSIFIED_BUCKET = "unclassified"
 
+# DSpark draft workers run their 3 draft layers and draft head on a secondary
+# decode stream. On a 12-23 real A3 decode trace the secondary stream carried
+# 6 SparseFlashMla ops (3 draft layers x 2 steps), vs 80 on the target stream;
+# core-op counts alone identify it without hardcoding stream ids. Any other
+# stream carrying a small minority (<=25%) of the dominant stream's layer-core
+# ops is treated as a draft stream.
+DRAFT_STREAM_CORE_OP_TYPES = frozenset(
+    {"sparseflashmla", "moegatingtopk", "groupedmatmul"}
+)
+DRAFT_STREAM_MAX_CORE_RATIO = 0.25
 
-def classify_op_to_block(op_name: str, op_type: str, task_type: str = "") -> Optional[BlockId]:
-    """Map an Ascend CANN op_summary row to one of the 7-Block IDs, or ``None`` if unrecognized."""
+# LM head projection emits a logits shard whose feature dimension is the vocab
+# (or vocab / attention-TP). In the real 1017-w4a8 16-Die decode trace the
+# target LM head is MatMulV2 4,5120;320,4040,16,16 -> 4,64640 (64640 = 129280/2),
+# while hidden/FFN projections top out at 25600/16384. Use a conservative
+# feature-dimension floor plus name-based matching for other TP shards.
+LM_HEAD_MIN_OUTPUT_DIM = 32768
+
+
+def _get_str(row: Mapping[str, str], *keys: str) -> str:
+    for key in keys:
+        val = row.get(key)
+        if val is not None and str(val).strip() not in ("", "N/A", "NA", "None"):
+            return str(val).strip()
+    return ""
+
+
+def is_comm_row(row: Mapping[str, str]) -> bool:
+    """Return True for HCCL communication rows (summary or execution rows)."""
+    task_type = _get_str(row, "Task Type").upper()
+    op_type = _get_str(row, "OP Type", "Op Type").lower()
+    op_name = _get_str(row, "Op Name", "Name").lower()
+    return (
+        task_type in ("COMMUNICATION", "HCCL")
+        or op_type.startswith("hcom_")
+        or op_name.startswith("hcom_")
+    )
+
+
+def _comm_dedup_key(row: Mapping[str, str]) -> Tuple[str, str, str, str]:
+    return (
+        _get_str(row, "Device_id"),
+        _get_str(row, "Task Start Time(us)", "Start Time(us)"),
+        _get_str(row, "Task Duration(us)", "Duration(us)", "duration_us", "Task Duration"),
+        _get_str(row, "OP Type", "Op Type"),
+    )
+
+
+def _row_duration_us(row: Mapping[str, str]) -> float:
+    """Best-effort row duration using the same fallback rules as the analyzer."""
+    aic_col = _parse_optional_float(row, ("aicore_time(us)", "aic_time(us)"))
+    aiv_col = _parse_optional_float(row, ("aiv_time(us)", "aiv_vec_time(us)"))
+    dur_col = _parse_optional_float(
+        row, ("Task Duration(us)", "Duration(us)", "duration_us", "Task Duration")
+    )
+    if dur_col is not None and dur_col > 0.0:
+        return dur_col
+    if aic_col is not None or aiv_col is not None:
+        task_type = _get_str(row, "Task Type").upper()
+        if task_type == "MIX_AIC" and aic_col is not None and aiv_col is not None:
+            return max(aic_col, aiv_col)
+        return max(aic_col or 0.0, 0.0) + max(aiv_col or 0.0, 0.0)
+    return 0.0
+
+
+def _dedup_comm_rows(
+    rows: Sequence[Mapping[str, str]],
+) -> Tuple[List[Mapping[str, str]], Dict[str, Any]]:
+    """Drop duplicate HCCL rows while keeping every collective counted once.
+
+    Real CANN traces emit each collective as an ``hcom_*`` summary row plus an
+    ``AivKernel`` execution row with identical start/duration/OP Type. Only
+    rows classified as communication are grouped, so legitimately repeated
+    compute ops are never collapsed.
+    """
+    duration_before = sum(_row_duration_us(r) for r in rows)
+    groups: Dict[Tuple[str, str, str, str], List[Mapping[str, str]]] = (
+        collections.defaultdict(list)
+    )
+    for row in rows:
+        if is_comm_row(row):
+            groups[_comm_dedup_key(row)].append(row)
+
+    dropped_ids: set[int] = set()
+    duplicate_groups = 0
+    for group in groups.values():
+        if len(group) <= 1:
+            continue
+        duplicate_groups += 1
+        # Prefer the hcom_* summary row over the AivKernel execution detail row.
+        ordered = sorted(
+            group,
+            key=lambda r: 0 if "hcom" in _get_str(r, "Op Name", "Name").lower() else 1,
+        )
+        for duplicate in ordered[1:]:
+            dropped_ids.add(id(duplicate))
+
+    deduped = [row for row in rows if id(row) not in dropped_ids]
+    duration_after = sum(_row_duration_us(r) for r in deduped)
+    removed = duration_before - duration_after
+    stats: Dict[str, Any] = {
+        "enabled": True,
+        "method": (
+            "communication rows grouped by (Device_id, Task Start Time(us), "
+            "Task Duration(us), OP Type); keep hcom_* summary over AivKernel duplicate"
+        ),
+        "duplicate_groups_removed": duplicate_groups,
+        "duplicate_rows_removed": len(dropped_ids),
+        "rows_before": len(rows),
+        "rows_after": len(deduped),
+        "duration_before_us": round(duration_before, 3),
+        "duration_removed_us": round(removed, 3),
+        "duration_after_us": round(duration_after, 3),
+    }
+    return deduped, stats
+
+
+def _detect_draft_streams(rows: Sequence[Mapping[str, str]]) -> Dict[str, Any]:
+    """Identify DSpark draft streams by secondary-stream layer-core op counts."""
+    core_counts: collections.Counter[str] = collections.Counter()
+    for row in rows:
+        if is_comm_row(row):
+            continue
+        stream_id = _get_str(row, "Stream ID")
+        if not stream_id or stream_id.upper() in ("N/A", "NA", "NONE"):
+            continue
+        op_type = _get_str(row, "OP Type", "Op Type").lower()
+        if op_type in DRAFT_STREAM_CORE_OP_TYPES:
+            core_counts[stream_id] += 1
+    if not core_counts:
+        return {
+            "main_stream": None,
+            "draft_streams": [],
+            "core_op_counts_by_stream": {},
+            "rule": "no layer-core ops with stream ids; draft classification falls back to op names",
+        }
+    ordered = core_counts.most_common()
+    main_stream, main_count = ordered[0]
+    threshold = max(1, int(main_count * DRAFT_STREAM_MAX_CORE_RATIO))
+    draft_streams = sorted(
+        sid for sid, count in ordered if sid != main_stream and 0 < count <= threshold
+    )
+    return {
+        "main_stream": main_stream,
+        "draft_streams": draft_streams,
+        "core_op_counts_by_stream": dict(ordered),
+        "core_op_types": sorted(DRAFT_STREAM_CORE_OP_TYPES),
+        "rule": (
+            "non-comm stream other than dominant layer-core stream carrying "
+            f"<= {DRAFT_STREAM_MAX_CORE_RATIO:.0%} of its SparseFlashMla/MoeGatingTopK/GroupedMatmul count"
+        ),
+    }
+
+
+def _parse_shape_dims(text: str) -> List[int]:
+    if not text:
+        return []
+    return [int(x) for x in re.findall(r"\d+", str(text))]
+
+
+def _is_lm_head_op(op_name: str, op_type: str, output_shapes: str = "") -> bool:
+    """Match LM head / vocab projection ops without relying on fragile names."""
+    text = f"{op_name} {op_type}".lower()
+    if any(k in text for k in ("lmhead", "lm_head", "vocab_proj", "vocabproj")):
+        return True
+    if "matmul" in op_type.lower():
+        dims = _parse_shape_dims(output_shapes)
+        if dims and max(dims) >= LM_HEAD_MIN_OUTPUT_DIM:
+            return True
+    return False
+
+
+def classify_op_to_block(
+    op_name: str,
+    op_type: str,
+    task_type: str = "",
+    output_shapes: str = "",
+) -> Optional[BlockId]:
+    """Map a non-communication op_summary row to a compute block, or ``None``.
+
+    Communication rows (``is_comm_row``) must be separated into ``comm`` before
+    calling this function; they no longer map to ``KD`` or ``KE``.
+    Rules are ordered from most specific to broadest:
+      - DSpark/draft markers (name based; draft-stream ops are also handled by
+        the caller via ``_detect_draft_streams``) -> KDH.
+      - LM head / vocab projection (name or large vocab-dim matmul) -> KH.
+      - Sampler / speculative verify accept/output-token glue -> KT.
+      - Embedding -> KI; MoE routing/dispatch/combine shell -> KE;
+        grouped GEMM / SwiGLU experts -> KM; attention/MLA/indexer/RoPE -> KA;
+        RMSNorm/residual spine -> KD.
+    """
     text = f"{op_name} {op_type}".lower()
 
-    if any(k in text for k in ("dspark", "draft", "mtp")):
+    # Real decode trace evidence: ``_fused_correct_drafts_and_bonus_kernel``
+    # (DSpark verify correction), ``_markov_sample_partial_kernel`` /
+    # ``_markov_sample_finish_kernel`` (DSpark Markov draft sampling, normally
+    # already captured by the draft-stream rule), and mock ``dspark_draft_*``.
+    if any(k in text for k in ("dspark", "draft", "mtp", "markov")):
         return BlockId.KDH
-    if any(k in text for k in ("lmhead", "lm_head", "vocab_proj")):
+    # Real decode trace: target LM head MatMulV2 ``4,5120;320,4040,16,16 ->
+    # 4,64640`` (vocab shard 64640 = 129280/2); prefill ``1,64640``.
+    if _is_lm_head_op(op_name, op_type, output_shapes):
         return BlockId.KH
-    if any(k in text for k in ("topk_topp", "topktopp", "sampler", "sample")):
+    # Real decode stream-45 verify glue: ``_row_argmax_kernel`` (over 4x129280
+    # logits), ``_build_out_tokens_kernel``, ``_finalize_accept_lens_kernel``;
+    # mock sample ``sampler_TopKTopPSample``. All belong to KT per block spec
+    # (Logits -> Top-K/Top-P / Spec Verify).
+    if any(
+        k in text
+        for k in (
+            "topk_topp",
+            "topktopp",
+            "sampler",
+            "sample",
+            "argmax",
+            "accept_len",
+            "out_tokens",
+        )
+    ):
         return BlockId.KT
     if any(k in text for k in ("embed", "gatherv2", "input_ids")):
         return BlockId.KI
@@ -166,11 +386,52 @@ def classify_op_to_block(op_name: str, op_type: str, task_type: str = "") -> Opt
         return BlockId.KM
     if any(k in text for k in ("attention", "mla", "fia", "oproj", "o_proj", "indexer", "rope")):
         return BlockId.KA
-    if any(k in text for k in ("rmsnorm", "layernorm", "residual", "allreduce", "hcom")):
+    if any(k in text for k in ("rmsnorm", "layernorm", "residual")):
         return BlockId.KD
-    if task_type.upper() == "HCCL":
-        return BlockId.KE
     return None
+
+
+def _unclassified_family(op_name: str, op_type: str, task_type: str = "") -> str:
+    """Bucket unclassified ops into auditable families instead of guessing blocks.
+
+    Observed on the real decode trace: ``matmul`` covers MatMulV2 /
+    QuantBatchMatmulV3 / TransposeBatchMatMul / BatchMatMulV2 not mapped to
+    KH/KM; ``mhc`` covers MhcPreSinkhornV2 / MhcPost / ``_mhc_combine_kernel``;
+    ``attention_glue`` covers rotary/compressor/SWA/KV-scatter/padding glue
+    whose exact block (KA vs KD) is not asserted without further evidence;
+    remaining vector/CPU kernels are kept as ``vector_glue`` / ``cpu_glue``.
+    """
+    text = f"{op_name} {op_type}".lower()
+    if "mhc" in text or "sinkhorn" in text:
+        return "mhc"
+    if "matmul" in op_type.lower():
+        return "matmul"
+    # InplacePartialRotaryMul, CompressorV2, _zero_dead_attn_rows_by_loc_kernel,
+    # _fill_padded_rows_kernel, _scatter_dsv41_bf16_rows_kernel, metadata ops.
+    if any(
+        k in text
+        for k in (
+            "rotary",
+            "compressor",
+            "swa",
+            "zero_dead_attn",
+            "fill_padded",
+            "scatter_dsv41",
+            "metadata",
+        )
+    ):
+        return "attention_glue"
+    tt = task_type.upper()
+    if tt == "AI_CPU":
+        return "cpu_glue"
+    if tt in ("AI_VECTOR_CORE", "MIX_AIV"):
+        return "vector_glue"
+    return "other"
+
+
+def _comm_collective_label(op_type: str, op_name: str) -> str:
+    label = op_type.strip() or op_name.strip()
+    return label or "unknown"
 
 
 def _parse_float(
@@ -254,51 +515,52 @@ def analyze_op_summary_csv(
 
     path = Path(csv_path)
     resolved_mode = _resolve_msprof_mode(path, mode)
-    rows, detected_encoding = _read_csv_rows_with_fallback(path)
+    raw_rows, detected_encoding = _read_csv_rows_with_fallback(path)
+    rows, dedup_stats = _dedup_comm_rows(raw_rows)
+    draft_info = _detect_draft_streams(rows)
+    draft_streams = set(draft_info.get("draft_streams", []))
 
     block_us: Dict[str, float] = {b.value: 0.0 for b in BlockId}
     block_counts: Dict[str, int] = {b.value: 0 for b in BlockId}
-    block_us[UNCLASSIFIED_BUCKET] = 0.0
-    block_counts[UNCLASSIFIED_BUCKET] = 0
+    for key in (COMM_BUCKET, UNCLASSIFIED_BUCKET):
+        block_us[key] = 0.0
+        block_counts[key] = 0
+
+    comm_collective: Dict[str, List[Any]] = {}
+    unclassified_family_us: Dict[str, float] = collections.defaultdict(float)
+    unclassified_family_cnt: collections.Counter[str] = collections.Counter()
+    unclassified_family_ops: Dict[str, Dict[Tuple[str, str], List[Any]]] = (
+        collections.defaultdict(dict)
+    )
 
     total_op_us = 0.0
     total_wait_us = 0.0
     hccl_us = 0.0
     hccl_wait_us = 0.0
 
-    # Direct hardware core time columns from real CANN msprof
+    # Direct hardware core time columns from real CANN msprof (compute rows only)
     aicore_time_us = 0.0
     aiv_time_us = 0.0
 
-    # Overlapping intra-op pipe active microsecond accumulators
+    # Overlapping intra-op pipe active microsecond accumulators (compute rows only)
     aic_us = 0.0
     aiv_us = 0.0
     mte2_us = 0.0
     mte3_us = 0.0
 
-    # Timeline gap bubble estimation
+    # Timeline gap bubble estimation (uses all deduplicated rows, comm included)
     parsed_spans: List[Tuple[float, float]] = []
 
     for row in rows:
-        op_name = row.get("Op Name", row.get("Name", ""))
-        op_type = row.get("OP Type", row.get("Op Type", ""))
-        task_type = row.get("Task Type", "")
+        op_name = row.get("Op Name", row.get("Name", "")) or ""
+        op_type = row.get("OP Type", row.get("Op Type", "")) or ""
+        task_type = row.get("Task Type", "") or ""
+        output_shapes = row.get("Output Shapes", "") or ""
+        stream_id = _get_str(row, "Stream ID")
 
         aic_col = _parse_optional_float(row, ("aicore_time(us)", "aic_time(us)"))
         aiv_col = _parse_optional_float(row, ("aiv_time(us)", "aiv_vec_time(us)"))
-        dur_col = _parse_optional_float(
-            row, ("Task Duration(us)", "Duration(us)", "duration_us", "Task Duration")
-        )
-        if dur_col is not None and dur_col > 0.0:
-            dur_us = dur_col
-        elif aic_col is not None or aiv_col is not None:
-            # Prefer real CANN aicore_time(us) / aiv_time(us) when Task Duration is absent/zero
-            if task_type.upper() == "MIX_AIC" and aic_col is not None and aiv_col is not None:
-                dur_us = max(aic_col, aiv_col)
-            else:
-                dur_us = max(aic_col or 0.0, 0.0) + max(aiv_col or 0.0, 0.0)
-        else:
-            dur_us = 0.0
+        dur_us = _row_duration_us(row)
 
         wait_us = _parse_float(row, ("Task Wait Time(us)", "Wait Time(us)"))
         start_us = _parse_float(row, ("Task Start Time(us)", "Start Time(us)"))
@@ -314,22 +576,54 @@ def analyze_op_summary_csv(
             _parse_float(row, ("aiv_mte3_ratio",)),
         )
 
-        bid = classify_op_to_block(op_name, op_type, task_type)
-        bucket_key = bid.value if bid is not None else UNCLASSIFIED_BUCKET
+        is_comm = is_comm_row(row)
+        if is_comm:
+            bucket_key = COMM_BUCKET
+        elif stream_id in draft_streams:
+            # Draft stream rows include draft layers, draft LM head/embedding
+            # and Markov sampling; keep them in KDH so draft cost is isolated.
+            bucket_key = BlockId.KDH.value
+        else:
+            bid = classify_op_to_block(
+                op_name, op_type, task_type, output_shapes=output_shapes
+            )
+            bucket_key = bid.value if bid is not None else UNCLASSIFIED_BUCKET
+
         block_us[bucket_key] += dur_us
         block_counts[bucket_key] += 1
+
+        if is_comm:
+            label = _comm_collective_label(op_type, op_name)
+            acc = comm_collective.setdefault(label, [0, 0.0])
+            acc[0] += 1
+            acc[1] += dur_us
+        elif bucket_key == UNCLASSIFIED_BUCKET:
+            family = _unclassified_family(op_name, op_type, task_type)
+            unclassified_family_us[family] += dur_us
+            unclassified_family_cnt[family] += 1
+            op_acc = unclassified_family_ops[family].setdefault(
+                (op_type, op_name), [0, 0.0]
+            )
+            op_acc[0] += 1
+            op_acc[1] += dur_us
 
         total_op_us += dur_us
         total_wait_us += wait_us
 
-        is_hccl = (
-            task_type.upper() == "HCCL"
-            or "hcom" in op_name.lower()
-            or "distribute" in op_name.lower()
-        )
+        # Existing HCCL timeline accounting: communication summaries plus the
+        # MoE dispatch/combine MIX_AIV kernels (names contain "distribute").
+        is_hccl = is_comm or ("distribute" in op_name.lower())
         if is_hccl:
             hccl_us += dur_us
             hccl_wait_us += wait_us
+
+        if start_us > 0 or dur_us > 0:
+            parsed_spans.append((start_us, start_us + dur_us))
+
+        # Communication rows (including any unmatched COMMUNICATION AivKernel)
+        # are excluded from compute pipe numerators.
+        if is_comm:
+            continue
 
         if aic_col is not None:
             aicore_time_us += aic_col
@@ -357,9 +651,6 @@ def analyze_op_summary_csv(
         mte2_us += mte_base * mte2_r
         mte3_us += mte_base * mte3_r
 
-        if start_us > 0 or dur_us > 0:
-            parsed_spans.append((start_us, start_us + dur_us))
-
     # Compute wall span & inter-op timeline gap bubble (non-overlapping with kernel execution)
     gap_bubble_us = 0.0
     wall_span_us = total_op_us
@@ -376,46 +667,119 @@ def analyze_op_summary_csv(
     # Keep pipe_bubble cleanly separated from intra-op pipe utilization metrics
     pipe_bubble_us = max(total_wait_us, gap_bubble_us)
     wall_denom_us = max(wall_span_us, total_op_us, 1e-9)
-    op_denom_us = max(total_op_us, 1e-9)
+    comm_us = block_us[COMM_BUCKET]
+    compute_us = max(total_op_us - comm_us, 0.0)
+
+    def _pct(num: float, denom: float) -> float:
+        return round((num / denom) * 100.0, 2) if denom > 0 else 0.0
 
     block_breakdown: Dict[str, Dict[str, Any]] = {}
-    for bucket_key in [b.value for b in BlockId] + [UNCLASSIFIED_BUCKET]:
+    for bucket_key in [b.value for b in BlockId] + [COMM_BUCKET, UNCLASSIFIED_BUCKET]:
         us = block_us[bucket_key]
         block_breakdown[bucket_key] = {
             "op_count": block_counts[bucket_key],
             "duration_us": round(us, 3),
             "per_step_duration_us": round(us / steps, 3),
-            "share_pct": round((us / total_op_us) * 100.0, 2) if total_op_us > 0 else 0.0,
+            "share_pct": _pct(us, total_op_us),
+            "share_of_compute_pct": (
+                None if bucket_key == COMM_BUCKET else _pct(us, compute_us)
+            ),
         }
 
+    comm_by_collective: Dict[str, Dict[str, Any]] = {}
+    for label, (count, us) in sorted(
+        comm_collective.items(), key=lambda kv: -float(kv[1][1])
+    ):
+        comm_by_collective[label] = {
+            "op_count": int(count),
+            "duration_us": round(float(us), 3),
+            "per_step_duration_us": round(float(us) / steps, 3),
+            "share_pct": _pct(float(us), total_op_us),
+        }
+    comm_breakdown: Dict[str, Any] = {
+        "bucket": COMM_BUCKET,
+        "op_count": block_counts[COMM_BUCKET],
+        "duration_us": round(comm_us, 3),
+        "per_step_duration_us": round(comm_us / steps, 3),
+        "share_pct": _pct(comm_us, total_op_us),
+        "by_collective": comm_by_collective,
+    }
+
+    unclassified_families: Dict[str, Dict[str, Any]] = {}
+    for family in sorted(
+        unclassified_family_us, key=lambda f: -unclassified_family_us[f]
+    ):
+        top_ops = sorted(
+            unclassified_family_ops[family].items(),
+            key=lambda kv: -float(kv[1][1]),
+        )[:5]
+        unclassified_families[family] = {
+            "op_count": int(unclassified_family_cnt[family]),
+            "duration_us": round(unclassified_family_us[family], 3),
+            "per_step_duration_us": round(unclassified_family_us[family] / steps, 3),
+            "share_pct": _pct(unclassified_family_us[family], total_op_us),
+            "share_of_unclassified_pct": _pct(
+                unclassified_family_us[family], block_us[UNCLASSIFIED_BUCKET]
+            ),
+            "top_ops": [
+                {
+                    "op_type": key[0],
+                    "op_name": key[1],
+                    "op_count": int(val[0]),
+                    "duration_us": round(float(val[1]), 3),
+                }
+                for key, val in top_ops
+            ],
+        }
+    unclassified_breakdown: Dict[str, Any] = {
+        "bucket": UNCLASSIFIED_BUCKET,
+        "op_count": block_counts[UNCLASSIFIED_BUCKET],
+        "duration_us": round(block_us[UNCLASSIFIED_BUCKET], 3),
+        "per_step_duration_us": round(block_us[UNCLASSIFIED_BUCKET] / steps, 3),
+        "share_pct": _pct(block_us[UNCLASSIFIED_BUCKET], total_op_us),
+        "families": unclassified_families,
+    }
+
     compute_busy_us = max(0.0, wall_span_us - gap_bubble_us - hccl_us)
+    pipe_denom_us = compute_busy_us if compute_busy_us > 0 else max(compute_us, 1e-9)
     hw_breakdown = {
-        # Overlapping intra-op pipe utilization (relative to kernel execution time)
+        "pipe_active_scope": "compute_ops_only (communication/HCCL rows excluded from pipe numerators)",
+        "pipe_utilization_denominator_us": round(pipe_denom_us, 3),
+        "pipe_utilization_denominator_basis": (
+            "compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us"
+        ),
+        "compute_op_duration_us": round(compute_us, 3),
+        # Overlapping intra-op pipe utilization (relative to compute-busy wall)
         "aic_active_us": round(aic_us, 3),
-        "aic_share_pct": round((aic_us / op_denom_us) * 100.0, 2),
+        "aic_share_pct": _pct(aic_us, pipe_denom_us),
         "aiv_active_us": round(aiv_us, 3),
-        "aiv_share_pct": round((aiv_us / op_denom_us) * 100.0, 2),
+        "aiv_share_pct": _pct(aiv_us, pipe_denom_us),
         "mte2_active_us": round(mte2_us, 3),
-        "mte2_share_pct": round((mte2_us / op_denom_us) * 100.0, 2),
+        "mte2_share_pct": _pct(mte2_us, pipe_denom_us),
         "mte3_active_us": round(mte3_us, 3),
-        "mte3_share_pct": round((mte3_us / op_denom_us) * 100.0, 2),
+        "mte3_share_pct": _pct(mte3_us, pipe_denom_us),
         "aicore_time_us": round(aicore_time_us, 3),
         "aiv_time_us": round(aiv_time_us, 3),
         "intra_op_pipe_util_pct": {
-            "denominator": "total_op_duration_us (pipes overlap inside kernels)",
-            "aic_pct": round((aic_us / op_denom_us) * 100.0, 2),
-            "aiv_pct": round((aiv_us / op_denom_us) * 100.0, 2),
-            "mte2_pct": round((mte2_us / op_denom_us) * 100.0, 2),
-            "mte3_pct": round((mte3_us / op_denom_us) * 100.0, 2),
+            "denominator": (
+                "compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us "
+                "(communication rows excluded from active-time numerators)"
+            ),
+            "denominator_us": round(pipe_denom_us, 3),
+            "aic_pct": _pct(aic_us, pipe_denom_us),
+            "aiv_pct": _pct(aiv_us, pipe_denom_us),
+            "mte2_pct": _pct(mte2_us, pipe_denom_us),
+            "mte3_pct": _pct(mte3_us, pipe_denom_us),
         },
         # Inter-op timeline bubble & HCCL (relative to wall_span_us, kept separate from intra-op pipes)
         "task_wait_us": round(total_wait_us, 3),
         "timeline_gap_us": round(gap_bubble_us, 3),
         "pipe_bubble_us": round(pipe_bubble_us, 3),
-        "pipe_bubble_pct": round((pipe_bubble_us / wall_denom_us) * 100.0, 2),
+        "pipe_bubble_pct": _pct(pipe_bubble_us, wall_denom_us),
         "hccl_total_us": round(hccl_us, 3),
         "hccl_wait_us": round(hccl_wait_us, 3),
-        "hccl_share_pct": round((hccl_us / wall_denom_us) * 100.0, 2),
+        "hccl_share_pct": _pct(hccl_us, wall_denom_us),
+        "hccl_total_includes_distribute_moe": True,
         "timeline_partition_us": {
             "denominator": "wall_span_us (non-overlapping wall-clock partition)",
             "compute_busy_us": round(compute_busy_us, 3),
@@ -442,11 +806,20 @@ def analyze_op_summary_csv(
         "csv_encoding": detected_encoding,
         "steps": steps,
         "num_ops": len(rows),
+        "num_ops_raw": len(raw_rows),
+        "dedup": dedup_stats,
         "total_op_duration_us": round(total_op_us, 3),
+        "comm_duration_us": round(comm_us, 3),
+        "compute_duration_us": round(compute_us, 3),
+        "comm_share_pct": _pct(comm_us, total_op_us),
+        "compute_share_pct": _pct(compute_us, total_op_us),
         "wall_span_us": round(wall_span_us, 3),
         "total_wall_span_ms": round(total_wall_ms, 4),
         "measured_step_ms": round(measured_step_ms, 4),
         "block_breakdown": block_breakdown,
+        "comm_breakdown": comm_breakdown,
+        "unclassified_breakdown": unclassified_breakdown,
+        "draft_stream_detection": draft_info,
         "hardware_breakdown": hw_breakdown,
         "a3_sol": sol.to_dict(),
         "sol_efficiency_pct": round(sol_efficiency_pct, 2),
@@ -461,6 +834,7 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         if not summary.get("hardware_verified", False)
         else "> **[HARDWARE NPU — HARDWARE VERIFIED]**"
     )
+    dedup = summary.get("dedup", {})
     lines: List[str] = [
         "# Atlas 800T A3 (16 Dies) msprof & SOL Analysis Report",
         "",
@@ -469,7 +843,14 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         f"- **Mode**: `{summary['mode']}` | **Evidence Class**: `{summary['evidence_class']}` | "
         f"**Hardware Verified**: `{summary['hardware_verified']}` | **Approvable**: `{summary['approvable']}`",
         f"- **Source CSV**: `{summary['source_csv']}` (`encoding={summary.get('csv_encoding', 'utf-8')}`)",
-        f"- **Operators Parsed**: `{summary['num_ops']}` | **Captured Steps**: `{summary.get('steps', 1)}`",
+        f"- **Operators Parsed**: `{summary['num_ops']}` (deduped from `{summary.get('num_ops_raw', summary['num_ops'])}` raw rows) "
+        f"| **Captured Steps**: `{summary.get('steps', 1)}`",
+        f"- **HCCL Dedup**: removed `{dedup.get('duplicate_rows_removed', 0)}` duplicate comm rows "
+        f"(`{dedup.get('rows_before', summary['num_ops'])}` -> `{dedup.get('rows_after', summary['num_ops'])}`); "
+        f"duration `{dedup.get('duration_before_us', 0.0) / 1000.0:.3f} ms` -> "
+        f"`{summary['total_op_duration_us'] / 1000.0:.3f} ms` "
+        f"(comm `{summary.get('comm_duration_us', 0.0) / 1000.0:.3f} ms`, "
+        f"compute `{summary.get('compute_duration_us', 0.0) / 1000.0:.3f} ms`)",
         f"- **Per-Step Decode Span**: `{summary['measured_step_ms']:.4f} ms` "
         f"(total trace wall span: `{summary['wall_span_us']:.1f} us` / `{summary.get('steps', 1)}` steps)",
         f"- **Context Tier**: `{summary['a3_sol']['context_tier']}` (`{summary['a3_sol']['context_len']}` tokens)",
@@ -477,9 +858,9 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         f"(Non-overlapped roof: `{summary['a3_sol']['sol_non_overlapped_ms']:.4f} ms`)",
         f"- **Achieved SOL Efficiency**: `{summary['sol_efficiency_pct']:.2f}%`",
         "",
-        "## 1. Per-Block Time Breakdown",
+        "## 1. Per-Block Time Breakdown (Dedup Total Share)",
         "",
-        "| Block | Op Count | Total Duration (us) | Per-Step (us) | Share (%) |",
+        "| Block | Op Count | Total Duration (us) | Per-Step (us) | Share of Dedup Total (%) |",
         "|---|---:|---:|---:|---:|",
     ]
     for bid, stats in summary["block_breakdown"].items():
@@ -488,13 +869,53 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
             f"{stats.get('per_step_duration_us', stats['duration_us']):.2f} | {stats['share_pct']:.2f}% |"
         )
 
+    comm_bd = summary.get("comm_breakdown", {})
+    lines.extend(
+        [
+            "",
+            "### 1b. Communication Bucket (`comm`) by Collective",
+            "",
+            "| Collective | Op Count | Duration (us) | Per-Step (us) | Share of Dedup Total (%) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
+    for label, stats in comm_bd.get("by_collective", {}).items():
+        lines.append(
+            f"| `{label}` | {stats['op_count']} | {stats['duration_us']:.2f} | "
+            f"{stats['per_step_duration_us']:.2f} | {stats['share_pct']:.2f}% |"
+        )
+
+    unc_bd = summary.get("unclassified_breakdown", {})
+    lines.extend(
+        [
+            "",
+            "### 1c. Unclassified Operator Families",
+            "",
+            "| Family | Op Count | Duration (us) | Per-Step (us) | Share of Dedup Total (%) | Share of Unclassified (%) |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    families = unc_bd.get("families", {})
+    if families:
+        for family, stats in families.items():
+            lines.append(
+                f"| `{family}` | {stats['op_count']} | {stats['duration_us']:.2f} | "
+                f"{stats['per_step_duration_us']:.2f} | {stats['share_pct']:.2f}% | "
+                f"{stats['share_of_unclassified_pct']:.2f}% |"
+            )
+    else:
+        lines.append("| _(none)_ | 0 | 0.00 | 0.00 | 0.00% | 0.00% |")
+
     hw = summary["hardware_breakdown"]
     lines.extend(
         [
             "",
             "## 2. Ascend NPU Pipe & Communication Breakdown",
             "",
-            "### 2a. Intra-Op Pipe Utilization (Overlapping Pipes, % of Total Op Execution)",
+            "### 2a. Intra-Op Pipe Utilization (Overlapping Pipes; Non-Comm Ops, % of Compute-Busy Wall)",
+            "",
+            f"- Pipe denominator: `{hw.get('pipe_utilization_denominator_us', 0.0):.2f} us` "
+            f"({hw.get('pipe_utilization_denominator_basis', 'compute_busy_us')})",
             "",
             "| Pipe Metric | Active Time (us) | Intra-Op Util (%) |",
             "|---|---:|---:|",
