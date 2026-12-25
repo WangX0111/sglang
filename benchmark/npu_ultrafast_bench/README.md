@@ -18,11 +18,12 @@
    - `timer.py`: Evaluator-exclusive `FrozenEventTimer` (`torch_npu.npu.Event(enable_timing=True)` on NPU, CPU/Mock fallback locally), sealed `_mock_latency_fn` identity/code integrity check, strict step-count check, slowest-rank aggregation, and **ABBA interleaved timing**.
    - `runtime.py`: `ResidentDecodeShell` unifying all components, independent proxy `candidate_call_count` dead-hook detection, explicit `NPUHardwareRequiredError` (`NPU_HARDWARE_REQUIRED`) fail-fast contract in `BENCH_MODE=npu`, and a pure-Python DeepSeek-V4.1-Flash CPU/Mock surrogate.
 
-2. **`dev/`** — 4-piece harness-agnostic CLI acceleration toolkit (all JSON & Markdown reports embed explicit `mode`, `evidence_class`, `hardware_verified`, and `approvable` provenance metadata; latency injection flags `--latency-factor` / `--latency-ms-override` are strictly forbidden outside `--mock`):
+2. **`dev/`** — 5-piece harness-agnostic CLI acceleration toolkit (all JSON & Markdown reports embed explicit `mode`, `evidence_class`, `hardware_verified`, and `approvable` provenance metadata; latency injection flags `--latency-factor` / `--latency-ms-override` are strictly forbidden outside `--mock`):
    - `resident_ab.py`: Resident weight-no-reload ABBA A/B engine (`--mock` locally; `NPU_HARDWARE_REQUIRED` fast-fail unless attached to a live A3 `ModelRunner`).
    - `tiered_gate.py`: 4-tier early-stop qualification gate (Tier 0 static trust + AST/compile -> Tier 1 single-block FP32 Golden + dead-hook check -> Tier 2 quick E2E ABBA speedup -> Tier 3 full `1K/8K/32K/128K` + slowest-rank + independent proxy call count + 3D verification + post-warmup runtime trust + A3 SOL redline).
    - `npu_queue.py`: Cross-platform file-locked async job queue (`submit` / `status` / `wait` / `logs` / `cancel` / `run-next` / `reap`) with PID liveness reaping, exclusive `--device-group` locks (`a3_16die` default), and process-group/tree termination.
-   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` (`utf-8-sig`/fallback encodings, `aicore_time(us)`/`aiv_time(us)` support, `--steps` per-step normalization) and computes Atlas 800T A3 16-Die theoretical HBM+comm SOL lower bound. Real-trace accounting: (a) **HCCL dedup** removes duplicate `AivKernel` execution rows that share `(Device_id, Task Start Time(us), Task Duration(us), OP Type)` with an `hcom_*` summary row, keeping one count per collective (`dedup` JSON stats); (b) communication rows (`Task Type=COMMUNICATION/HCCL` or `hcom_*`) are split into a separate `comm` bucket (`comm_breakdown` by collective) so `KD` holds only real norm/residual compute; (c) DSpark draft layers/head on a secondary decode stream are isolated to `KDH` (`draft_stream_detection`), LM head/vocab matmuls map to `KH`, and sampler/verify glue maps to `KT`; (d) remaining `unclassified` ops are decomposed into auditable families (`matmul`, `mhc`, `attention_glue`, `vector_glue`, `cpu_glue`, `other`) in `unclassified_breakdown`; (e) intra-op pipe numerators exclude communication rows and `pipe_utilization_denominator_us` is `compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us` (kept separate from inter-op `pipe_bubble`). `share_pct` is relative to deduped total op duration; `share_of_compute_pct` (blocks, `null` for `comm`) is relative to compute-only duration.
+   - `msprof_sol.py` + `sample_data/dsv41_decode_mock_op_summary.csv`: Parses Ascend `op_summary.csv` (`utf-8-sig`/fallback encodings, `aicore_time(us)`/`aiv_time(us)` support, `--steps` per-step normalization, `--phase auto|decode|prefill`). HCCL duplicate execution rows are removed, communication is a separate `comm` bucket, DSpark secondary streams map to `KDH`, LM head maps to `KH`, and sampler/verify maps to `KT`. Shape/temporal attribution and the pipe denominator are specified under **msprof accounting contract** below.
+   - `inprocess_attach.py`: Real-only, in-process `ModelRunner` probe for KA/KM proxy hit counts and 50 `release -> drop_elastic_cuda_graph_state -> recapture_decode_cuda_graph` cycles with per-cycle reserved-HBM before/after evidence. It has no mock CLI, no cross-process attach, and fails with exit code 2 when the runner, targets, graph symbols, or `torch.npu` memory accessors are absent.
 
 3. **`verifier/`** — 3D FP32-Golden accuracy gate, hardened static/runtime anti-cheat, and built-in **NPU Kernel Variant Zoo**:
    - `metrics.py`: 3-dimensional FP32-Golden verification (fail-closed on missing/empty/mismatched block outputs, logprobs, or accept lengths).
@@ -58,6 +59,7 @@ benchmark/npu_ultrafast_bench/
 │   ├── tiered_gate.py
 │   ├── npu_queue.py
 │   ├── msprof_sol.py
+│   ├── inprocess_attach.py
 │   └── sample_data/
 │       └── dsv41_decode_mock_op_summary.csv
 ├── a3_launch/
@@ -74,6 +76,7 @@ benchmark/npu_ultrafast_bench/
     ├── test_frozen_shell.py
     ├── test_verifier.py
     ├── test_dev_tools.py
+    ├── test_inprocess_attach.py
     └── test_a3_launch.py
 ```
 
@@ -153,7 +156,39 @@ BENCH_MODE=mock bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab
      --csv /path/to/msprof/op_summary.csv --mode npu --steps 10 --context 8K --num-dies 16
    ```
    *(`num_ops` counts deduplicated operators; `num_ops_raw`, `dedup`, `comm_breakdown`, `unclassified_breakdown`, and `draft_stream_detection` expose the accounting basis. `share_pct` uses deduped total duration; pipe utilization uses `compute_busy_us` and excludes communication rows.)*
-5. **Reserved 2-Node 1P1D Extension (`--disaggregation-transfer-backend ascend`)**:
+
+   **msprof accounting contract**:
+   - **Dedup and shares**: `num_ops` is the deduplicated row count; `share_pct` uses deduplicated total duration, while `share_of_compute_pct` excludes `comm` from its denominator (`null` on the `comm` row itself).
+   - **Auditable attribution**: `classification_contract.rules` records each matched `rule_id`, target block, op count, duration, confidence counts, rationale, and matched layer ordinals. The DSV4.1 matmul rules use activation/output feature pairs: QKV/O/indexer/compressor projections map to `KA`; shared-expert `5120->4608` and `2304->5120` map to `KM`; router `5120->384` maps to `KE`. A shape-only matmul match is `medium`; repetition in a 40-layer time-ordered cycle raises it to `high`. The ordinal is a recurring cycle index, not an absolute model layer ID. Unknown shapes remain in `unclassified_breakdown.families`; they are never forced into a block.
+   - **mHC and attention glue**: `MhcPreSinkhornV2` / `MhcPost` are assigned to **KD** (the residual spine), not to a new block. Rotary, compressor, SWA/padding/KV-scatter glue, and the observed attention BMM shapes are assigned to **KA**.
+   - **Pipe denominator**: `pipe_utilization_denominator_us = compute_busy_us = wall_span_us - timeline_gap_us - comm_bucket_busy_us`. Only deduplicated `comm` rows are subtracted. MoE dispatch/combine stays in `KE`, in compute pipe numerators, and in this denominator; `moe_dispatch_combine_compute_us` reports its duration separately. Consequently `hccl_total_includes_distribute_moe=false`, and `hccl_total_us` / `hccl_busy_us` now mean comm-bucket time only.
+   - **Prefill SOL is N/A**: `--phase auto` recognizes `prefill` in the CSV filename; use `--phase prefill` for other names. Prefill emits `a3_sol=null`, `sol_status="not_applicable"`, `sol_efficiency_pct=null`, and `exceeds_physical_sol=null`, because the batch=1 decode HBM/communication model is not a prefill FLOPs roofline. A prefill FLOPs SOL is not implemented. Existing decode SOL fields and formulas are unchanged.
+
+5. **Minimal in-process attach / 50-cycle graph-memory probe**:
+   Stop serving traffic first. Inside each already initialized worker process, call:
+   ```python
+   from benchmark.npu_ultrafast_bench.dev.inprocess_attach import run_inprocess_attach
+   report = run_inprocess_attach(
+       model_runner=model_runner,
+       attn_backend=attn_backend,       # optional; defaults to model_runner.attn_backend
+       moe_target=moe_runner_core,      # real AscendRunnerCore or FusedMoE
+       decode_replay_fn=run_one_eager_decode,  # zero-argument closure, one real eager step
+       candidate_ka_fn=candidate_ka,    # optional; omit to count baseline hits
+       candidate_km_fn=candidate_km,    # optional; omit to count baseline hits
+       replay_steps=1,
+       cycles=50,
+       cuda_graph_bs_decode=(1,),
+   )
+   ```
+   For a minimal container harness without the HTTP/serving stack, put a factory in a separate module on `PYTHONPATH`. It must initialize the model/distributed context and return `model_runner`, `moe_target`, and a zero-argument `decode_replay_fn`; optional `attn_backend`, candidate functions, and graph release/drop overrides use the same names as the Python API. Then run one process per rank:
+   ```bash
+   PYTHONPATH=/tmp/a3-attach:$PYTHONPATH \
+     python -m benchmark.npu_ultrafast_bench.dev.inprocess_attach \
+     --harness a3_attach_harness:build --cycles 50 --replay-steps 1 \
+     --cuda-graph-bs-decode 1 --output-json /tmp/a3-attach/report.json
+   ```
+   The CLI always uses `torch.npu.memory_reserved()` and `torch.npu.synchronize()`; injected memory readers exist only for local unit tests and produce `mode="injected_test"`, `hardware_verified=false`. JSON contains replay/final KA and KM total/baseline/candidate counts, all graph phases, reserved bytes before/after every cycle, net growth/reclaim, and hook-restoration status. Original hooks are restored even on failure. The driver does **not** provide a cross-rank barrier, remote-PID attach, or a generic ModelRunner constructor: the harness owns rank-local model initialization and eager replay, and multi-rank recapture must be coordinated externally. Before/after reserved HBM alone does not prove zero fragmentation; real 16-Die validation remains pending.
+6. **Reserved 2-Node 1P1D Extension (`--disaggregation-transfer-backend ascend`)**:
    - Single source of truth: `a3_launch/templates/1p1d_a3_ascend_disagg.yaml` (parsed directly by `render_1p1d_launch.py` inside `launch_1p1d_prefill_decode.sh`).
    - Set `ASCEND_MF_STORE_URL=tcp://<PREFILL_IP>:24680` and `ASCEND_MF_TRANSFER_PROTOCOL=sdma` (intra-supernode) or `device_rdma` (cross-node).
    - Launch `ROLE=prefill` (`DEEPEP_HCCL_BUFFSIZE=2600`, `--attn-dp-size 4`, `--enable-prefill-cp`) and `ROLE=decode` (`DEEPEP_HCCL_BUFFSIZE=1200`, `--attn-dp-size 16`, `--cuda-graph-bs-decode 1`) using `a3_launch/templates/launch_1p1d_prefill_decode.sh`.
@@ -169,5 +204,5 @@ BENCH_MODE=mock bash benchmark/npu_ultrafast_bench/a3_launch/run_snapshot_and_ab
 | 5 Hard Guards (`ACLGraphSwapTransaction`, `WeightLayoutGuard`, `MultiRankSwapCoordinator`, `KVSnapshotDriver`, `CompileJitterGuard`) | **Verified** (all violation & rollback paths covered) | Validate real `NPUGraph` memory pool reclamation & zero HBM fragmentation across 50+ repeated `release -> drop -> recapture` cycles on 16 Dies; verify real HCCL `tp_group.barrier()` rollback under injected single-rank failure |
 | `FrozenEventTimer` (`torch_npu.npu.Event` / ABBA / step check / slowest-rank) | **Verified** (CPU/Mock backend + integrity checks) | Validate `torch_npu.npu.Event(enable_timing=True)` overhead & multi-rank jitter stability on real 16-Die decode |
 | 3D FP32-Golden Verifier, Static/Runtime Anti-Cheat, 4+4 Variant Zoo + 6 Adversarial Cases | **Verified** (100% pass/fail matrix in pytest) | Calibrate `ThreeDimThresholds` against real DeepSeek-V4.1-Flash W8A8 BF16 vs FP32 Golden outputs and real DSpark draft accept lengths |
-| 4-Piece CLI (`resident_ab`, `tiered_gate`, `npu_queue`, `msprof_sol`) | **Verified** (end-to-end CLI smoke + pytest) | Validate `msprof_sol.py` against live CANN `msprof` `op_summary*.csv` exports and calibrate `A3SOLConfig` bandwidth parameters against measured A3 16-Die microbenchmarks |
+| 5-Piece CLI (`resident_ab`, `tiered_gate`, `npu_queue`, `msprof_sol`, `inprocess_attach`) | **Verified locally** (synthetic CSV, mock runner, 50-cycle cleanup, fail-fast tests) | Run real KA/KM hit counting and 50-cycle HBM reclamation on all 16 Dies; calibrate A3 SOL bandwidth parameters against microbenchmarks |
 | `a3_launch/` scripts & 1P1D `memfabric_hybrid` templates | **Verified** (syntax/flag/template assertions) | Execute single-node 16-Die DSV4.1-Flash launch and 2-node 1P1D (`sdma` / `device_rdma`) transfer validation on real A3 cluster |

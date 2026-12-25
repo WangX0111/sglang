@@ -10,7 +10,8 @@ JSON + Markdown reports containing:
      intra-op pipe numerators exclude communication rows;
   3. Atlas 800T A3 (8 cards x 2 Dies = 16 Dies) theoretical HBM bandwidth &
      communication Speed-of-Light (SOL) lower bound with explicit configurable
-     assumptions.
+     assumptions. Decode uses the HBM/communication model; prefill reports SOL as N/A
+     until a separate FLOPs roofline is implemented.
 
 Dedup contract: real CANN traces emit a communication collective twice -- once
 as an ``hcom_*`` summary row (``Stream ID=N/A``) and once as an ``AivKernel``
@@ -176,6 +177,63 @@ DRAFT_STREAM_MAX_CORE_RATIO = 0.25
 # feature-dimension floor plus name-based matching for other TP shards.
 LM_HEAD_MIN_OUTPUT_DIM = 32768
 
+# Shape pairs are (activation input feature, output feature), excluding batch dims.
+# They were read from the second-round DSV4.1 traces; 40-layer temporal repetition
+# upgrades confidence from medium to high, while unknown shapes stay unclassified.
+DSV41_TARGET_LAYER_COUNT = 40
+DSV41_MATMUL_SHAPE_RULES: Dict[Tuple[int, int], Tuple[BlockId, str, str]] = {
+    (5120, 1280): (
+        BlockId.KA,
+        "shape.ka.qkv_hidden_to_latent",
+        "Hidden-to-latent QKV projection before SparseFlashMla.",
+    ),
+    (1280, 16384): (
+        BlockId.KA,
+        "shape.ka.qkv_latent_expand",
+        "Latent-to-QKV expansion following the 5120->1280 projection.",
+    ),
+    (4096, 5120): (
+        BlockId.KA,
+        "shape.ka.o_projection",
+        "Attention output projection after BMM and before mHC Post.",
+    ),
+    (1280, 4096): (
+        BlockId.KA,
+        "shape.ka.swa_projection",
+        "Low-ratio/SWA projection on the additional source-layer calls.",
+    ),
+    (5120, 512): (
+        BlockId.KA,
+        "shape.ka.indexer_projection",
+        "Hidden-to-indexer projection adjacent to norm, rotary, and sparse MLA.",
+    ),
+    (5120, 32): (
+        BlockId.KA,
+        "shape.ka.indexer_score_projection",
+        "Small hidden-to-indexer score projection on source layers.",
+    ),
+    (512, 128): (
+        BlockId.KA,
+        "shape.ka.compressor_projection",
+        "Compressor projection adjacent to rotary and compressed-KV scatter.",
+    ),
+    (5120, 4608): (
+        BlockId.KM,
+        "shape.km.shared_expert_up",
+        "Shared-expert up/gate projection paired with 2304->5120 down.",
+    ),
+    (2304, 5120): (
+        BlockId.KM,
+        "shape.km.shared_expert_down",
+        "Shared-expert down projection after SwiGLU.",
+    ),
+    (5120, 384): (
+        BlockId.KE,
+        "shape.ke.router_gate",
+        "Router projection to 384 expert logits before MoeGatingTopK.",
+    ),
+}
+
 
 def _get_str(row: Mapping[str, str], *keys: str) -> str:
     for key in keys:
@@ -330,65 +388,213 @@ def _is_lm_head_op(op_name: str, op_type: str, output_shapes: str = "") -> bool:
     return False
 
 
+def _split_shape_tensors(text: str) -> List[Tuple[int, ...]]:
+    shapes: List[Tuple[int, ...]] = []
+    for tensor_shape in str(text or "").split(";"):
+        dims = tuple(int(x) for x in re.findall(r"\d+", tensor_shape))
+        if dims:
+            shapes.append(dims)
+    return shapes
+
+
+def _classification(
+    block_id: Optional[BlockId],
+    rule_id: str,
+    confidence: str,
+    rationale: str,
+    *,
+    layer_ordinal: Optional[int] = None,
+) -> Tuple[Optional[BlockId], Dict[str, Any]]:
+    return block_id, {
+        "rule_id": rule_id,
+        "block": block_id.value if block_id is not None else UNCLASSIFIED_BUCKET,
+        "confidence": confidence,
+        "rationale": rationale,
+        "layer_ordinal": layer_ordinal,
+    }
+
+
+def _classify_matmul_with_evidence(
+    op_type: str,
+    *,
+    input_shapes: str,
+    output_shapes: str,
+    layer_ordinal: Optional[int],
+) -> Optional[Tuple[BlockId, Dict[str, Any]]]:
+    if "matmul" not in op_type.lower():
+        return None
+    inputs = _split_shape_tensors(input_shapes)
+    outputs = _split_shape_tensors(output_shapes)
+    if (
+        op_type.lower() in ("batchmatmulv2", "transposebatchmatmul")
+        and len(inputs) >= 2
+        and outputs
+        and len(inputs[0]) == 3
+        and len(inputs[1]) == 3
+        and len(outputs[0]) == 3
+        and inputs[0][0] == 4
+        and inputs[0][-1] == inputs[1][-1] == 4096
+        and outputs[0][-1] == 1024
+    ):
+        block_id, evidence = _classification(
+            BlockId.KA,
+            "shape.ka.attention_bmm",
+            "high" if layer_ordinal is not None else "medium",
+            "Four-head 4096-wide BMM between sparse MLA and the O projection.",
+            layer_ordinal=layer_ordinal,
+        )
+        assert block_id is not None
+        return block_id, evidence
+    if not inputs or not outputs:
+        return None
+    rule = DSV41_MATMUL_SHAPE_RULES.get((inputs[0][-1], outputs[0][-1]))
+    if rule is None:
+        return None
+    block_id, rule_id, rationale = rule
+    _, evidence = _classification(
+        block_id,
+        rule_id,
+        "high" if layer_ordinal is not None else "medium",
+        rationale,
+        layer_ordinal=layer_ordinal,
+    )
+    return block_id, evidence
+
+
+def _classify_op_with_evidence(
+    op_name: str,
+    op_type: str,
+    task_type: str = "",
+    output_shapes: str = "",
+    *,
+    input_shapes: str = "",
+    layer_ordinal: Optional[int] = None,
+) -> Tuple[Optional[BlockId], Dict[str, Any]]:
+    """Classify one operator and return the evidence needed to audit that choice."""
+    text = f"{op_name} {op_type}".lower()
+    if any(k in text for k in ("dspark", "draft", "mtp", "markov")):
+        return _classification(
+            BlockId.KDH,
+            "name.dspark_draft",
+            "high",
+            "Explicit DSpark/draft/MTP/Markov operator name.",
+            layer_ordinal=layer_ordinal,
+        )
+    if _is_lm_head_op(op_name, op_type, output_shapes):
+        return _classification(
+            BlockId.KH,
+            "shape_or_name.lm_head",
+            "high",
+            "Vocab projection name or matmul output feature >= 32768.",
+            layer_ordinal=layer_ordinal,
+        )
+    if any(
+        k in text
+        for k in (
+            "topk_topp", "topktopp", "sampler", "sample", "argmax",
+            "accept_len", "out_tokens",
+        )
+    ):
+        return _classification(
+            BlockId.KT,
+            "name.sampler_verify",
+            "high",
+            "Sampler, logits argmax, or speculative accept/output-token operator.",
+            layer_ordinal=layer_ordinal,
+        )
+    if "mhc" in text or "sinkhorn" in text:
+        return _classification(
+            BlockId.KD,
+            "name.mhc_residual",
+            "high",
+            "mHC Pre/Sinkhorn/Post mixes residual streams in the KD spine.",
+            layer_ordinal=layer_ordinal,
+        )
+
+    named_rules = (
+        (
+            ("embed", "gatherv2", "input_ids"),
+            BlockId.KI,
+            "name.embedding",
+            "Embedding or input-id gather.",
+        ),
+        (
+            ("gating", "routing", "dispatch", "combine", "topksoftmax"),
+            BlockId.KE,
+            "name.moe_route",
+            "Explicit MoE routing or dispatch.",
+        ),
+        (
+            ("groupedmatmul", "mega_moe", "fuseep", "swiglu", "moe_ffn"),
+            BlockId.KM,
+            "name.moe_expert",
+            "Explicit expert GEMM or activation.",
+        ),
+        (
+            ("attention", "mla", "fia", "oproj", "o_proj", "indexer", "rope"),
+            BlockId.KA,
+            "name.attention",
+            "Explicit attention/MLA/indexer/RoPE operator.",
+        ),
+        (
+            (
+                "rotary", "compressor", "swa", "zero_dead_attn",
+                "fill_padded", "scatter_dsv41", "metadata",
+            ),
+            BlockId.KA,
+            "name.attention_glue",
+            "Attention-layer rotary, compression, SWA, padding, or KV scatter.",
+        ),
+        (
+            ("rmsnorm", "layernorm", "residual"),
+            BlockId.KD,
+            "name.norm_residual",
+            "Norm/residual operator in the KD spine.",
+        ),
+    )
+    for keywords, block_id, rule_id, rationale in named_rules:
+        if any(keyword in text for keyword in keywords):
+            return _classification(
+                block_id, rule_id, "high", rationale, layer_ordinal=layer_ordinal
+            )
+
+    matmul = _classify_matmul_with_evidence(
+        op_type,
+        input_shapes=input_shapes,
+        output_shapes=output_shapes,
+        layer_ordinal=layer_ordinal,
+    )
+    if matmul is not None:
+        return matmul
+    family = _unclassified_family(op_name, op_type, task_type)
+    return _classification(
+        None,
+        f"fallback.unclassified.{family}",
+        "unassigned",
+        "No rule met the evidence threshold; retained in the family fallback.",
+        layer_ordinal=layer_ordinal,
+    )
+
+
 def classify_op_to_block(
     op_name: str,
     op_type: str,
     task_type: str = "",
     output_shapes: str = "",
+    *,
+    input_shapes: str = "",
+    layer_ordinal: Optional[int] = None,
 ) -> Optional[BlockId]:
-    """Map a non-communication op_summary row to a compute block, or ``None``.
-
-    Communication rows (``is_comm_row``) must be separated into ``comm`` before
-    calling this function; they no longer map to ``KD`` or ``KE``.
-    Rules are ordered from most specific to broadest:
-      - DSpark/draft markers (name based; draft-stream ops are also handled by
-        the caller via ``_detect_draft_streams``) -> KDH.
-      - LM head / vocab projection (name or large vocab-dim matmul) -> KH.
-      - Sampler / speculative verify accept/output-token glue -> KT.
-      - Embedding -> KI; MoE routing/dispatch/combine shell -> KE;
-        grouped GEMM / SwiGLU experts -> KM; attention/MLA/indexer/RoPE -> KA;
-        RMSNorm/residual spine -> KD.
-    """
-    text = f"{op_name} {op_type}".lower()
-
-    # Real decode trace evidence: ``_fused_correct_drafts_and_bonus_kernel``
-    # (DSpark verify correction), ``_markov_sample_partial_kernel`` /
-    # ``_markov_sample_finish_kernel`` (DSpark Markov draft sampling, normally
-    # already captured by the draft-stream rule), and mock ``dspark_draft_*``.
-    if any(k in text for k in ("dspark", "draft", "mtp", "markov")):
-        return BlockId.KDH
-    # Real decode trace: target LM head MatMulV2 ``4,5120;320,4040,16,16 ->
-    # 4,64640`` (vocab shard 64640 = 129280/2); prefill ``1,64640``.
-    if _is_lm_head_op(op_name, op_type, output_shapes):
-        return BlockId.KH
-    # Real decode stream-45 verify glue: ``_row_argmax_kernel`` (over 4x129280
-    # logits), ``_build_out_tokens_kernel``, ``_finalize_accept_lens_kernel``;
-    # mock sample ``sampler_TopKTopPSample``. All belong to KT per block spec
-    # (Logits -> Top-K/Top-P / Spec Verify).
-    if any(
-        k in text
-        for k in (
-            "topk_topp",
-            "topktopp",
-            "sampler",
-            "sample",
-            "argmax",
-            "accept_len",
-            "out_tokens",
-        )
-    ):
-        return BlockId.KT
-    if any(k in text for k in ("embed", "gatherv2", "input_ids")):
-        return BlockId.KI
-    if any(k in text for k in ("gating", "routing", "dispatch", "combine", "topksoftmax")):
-        return BlockId.KE
-    if any(k in text for k in ("groupedmatmul", "mega_moe", "fuseep", "swiglu", "moe_ffn")):
-        return BlockId.KM
-    if any(k in text for k in ("attention", "mla", "fia", "oproj", "o_proj", "indexer", "rope")):
-        return BlockId.KA
-    if any(k in text for k in ("rmsnorm", "layernorm", "residual")):
-        return BlockId.KD
-    return None
+    """Map a non-communication op_summary row to a compute block, or ``None``."""
+    block_id, _ = _classify_op_with_evidence(
+        op_name,
+        op_type,
+        task_type,
+        output_shapes,
+        input_shapes=input_shapes,
+        layer_ordinal=layer_ordinal,
+    )
+    return block_id
 
 
 def _unclassified_family(op_name: str, op_type: str, task_type: str = "") -> str:
@@ -427,6 +633,81 @@ def _unclassified_family(op_name: str, op_type: str, task_type: str = "") -> str
     if tt in ("AI_VECTOR_CORE", "MIX_AIV"):
         return "vector_glue"
     return "other"
+
+
+def _assign_layer_ordinals(
+    rows: Sequence[Mapping[str, str]],
+) -> Dict[int, int]:
+    """Assign a zero-based 40-layer cycle ordinal from per-signature time order."""
+    groups: Dict[Tuple[str, str, str, str], List[Mapping[str, str]]] = collections.defaultdict(list)
+    for row in rows:
+        if is_comm_row(row):
+            continue
+        key = (
+            _get_str(row, "Stream ID"),
+            _get_str(row, "OP Type", "Op Type"),
+            _get_str(row, "Input Shapes"),
+            _get_str(row, "Output Shapes"),
+        )
+        groups[key].append(row)
+
+    ordinals: Dict[int, int] = {}
+    for group in groups.values():
+        count = len(group)
+        if count < DSV41_TARGET_LAYER_COUNT or count % DSV41_TARGET_LAYER_COUNT:
+            continue
+        ordered = sorted(
+            group,
+            key=lambda row: _parse_float(row, ("Task Start Time(us)", "Start Time(us)")),
+        )
+        for occurrence, row in enumerate(ordered):
+            ordinals[id(row)] = occurrence % DSV41_TARGET_LAYER_COUNT
+    return ordinals
+
+
+def _record_classification(
+    stats: Dict[str, Dict[str, Any]],
+    evidence: Mapping[str, Any],
+    duration_us: float,
+) -> None:
+    rule_id = str(evidence["rule_id"])
+    acc = stats.setdefault(
+        rule_id,
+        {
+            "rule_id": rule_id,
+            "block": evidence["block"],
+            "rationale": evidence["rationale"],
+            "op_count": 0,
+            "duration_us": 0.0,
+            "confidence_counts": collections.Counter(),
+            "matched_layer_ordinals": set(),
+        },
+    )
+    acc["op_count"] += 1
+    acc["duration_us"] += duration_us
+    acc["confidence_counts"][str(evidence["confidence"])] += 1
+    layer_ordinal = evidence.get("layer_ordinal")
+    if layer_ordinal is not None:
+        acc["matched_layer_ordinals"].add(int(layer_ordinal))
+
+
+def _finalize_classification_rules(
+    stats: Mapping[str, Mapping[str, Any]],
+    steps: int,
+) -> Dict[str, Dict[str, Any]]:
+    finalized: Dict[str, Dict[str, Any]] = {}
+    for rule_id, raw in stats.items():
+        finalized[rule_id] = {
+            "rule_id": rule_id,
+            "block": raw["block"],
+            "rationale": raw["rationale"],
+            "op_count": raw["op_count"],
+            "duration_us": round(raw["duration_us"], 3),
+            "per_step_duration_us": round(raw["duration_us"] / steps, 3),
+            "confidence_counts": dict(sorted(raw["confidence_counts"].items())),
+            "matched_layer_ordinals": sorted(raw["matched_layer_ordinals"]),
+        }
+    return dict(sorted(finalized.items()))
 
 
 def _comm_collective_label(op_type: str, op_name: str) -> str:
@@ -507,6 +788,7 @@ def analyze_op_summary_csv(
     context_tier: str = "8K",
     steps: int = 1,
     mode: str = "auto",
+    phase: str = "auto",
     sol_config: Optional[A3SOLConfig] = None,
 ) -> Dict[str, Any]:
     """Parse an Ascend ``op_summary.csv`` and compute block, hardware, and SOL metrics."""
@@ -515,8 +797,15 @@ def analyze_op_summary_csv(
 
     path = Path(csv_path)
     resolved_mode = _resolve_msprof_mode(path, mode)
+    norm_phase = phase.strip().lower()
+    if norm_phase not in ("auto", "decode", "prefill"):
+        raise ValueError("phase must be 'auto', 'decode', or 'prefill'")
+    analysis_phase = (
+        "prefill" if "prefill" in path.name.lower() else "decode"
+    ) if norm_phase == "auto" else norm_phase
     raw_rows, detected_encoding = _read_csv_rows_with_fallback(path)
     rows, dedup_stats = _dedup_comm_rows(raw_rows)
+    layer_ordinals = _assign_layer_ordinals(rows)
     draft_info = _detect_draft_streams(rows)
     draft_streams = set(draft_info.get("draft_streams", []))
 
@@ -532,11 +821,13 @@ def analyze_op_summary_csv(
     unclassified_family_ops: Dict[str, Dict[Tuple[str, str], List[Any]]] = (
         collections.defaultdict(dict)
     )
+    classification_rules: Dict[str, Dict[str, Any]] = {}
 
     total_op_us = 0.0
     total_wait_us = 0.0
     hccl_us = 0.0
     hccl_wait_us = 0.0
+    moe_dispatch_combine_us = 0.0
 
     # Direct hardware core time columns from real CANN msprof (compute rows only)
     aicore_time_us = 0.0
@@ -556,6 +847,7 @@ def analyze_op_summary_csv(
         op_type = row.get("OP Type", row.get("Op Type", "")) or ""
         task_type = row.get("Task Type", "") or ""
         output_shapes = row.get("Output Shapes", "") or ""
+        input_shapes = row.get("Input Shapes", "") or ""
         stream_id = _get_str(row, "Stream ID")
 
         aic_col = _parse_optional_float(row, ("aicore_time(us)", "aic_time(us)"))
@@ -579,15 +871,35 @@ def analyze_op_summary_csv(
         is_comm = is_comm_row(row)
         if is_comm:
             bucket_key = COMM_BUCKET
+            evidence = {
+                "rule_id": "comm.hccl_row",
+                "block": COMM_BUCKET,
+                "confidence": "high",
+                "rationale": "HCCL summary/execution row after exact duplicate removal.",
+                "layer_ordinal": None,
+            }
         elif stream_id in draft_streams:
             # Draft stream rows include draft layers, draft LM head/embedding
             # and Markov sampling; keep them in KDH so draft cost is isolated.
             bucket_key = BlockId.KDH.value
+            evidence = {
+                "rule_id": "stream.dspark_draft",
+                "block": BlockId.KDH.value,
+                "confidence": "high",
+                "rationale": "Secondary stream with <=25% of the dominant stream layer-core op count.",
+                "layer_ordinal": layer_ordinals.get(id(row)),
+            }
         else:
-            bid = classify_op_to_block(
-                op_name, op_type, task_type, output_shapes=output_shapes
+            bid, evidence = _classify_op_with_evidence(
+                op_name,
+                op_type,
+                task_type,
+                output_shapes=output_shapes,
+                input_shapes=input_shapes,
+                layer_ordinal=layer_ordinals.get(id(row)),
             )
             bucket_key = bid.value if bid is not None else UNCLASSIFIED_BUCKET
+        _record_classification(classification_rules, evidence, dur_us)
 
         block_us[bucket_key] += dur_us
         block_counts[bucket_key] += 1
@@ -610,10 +922,10 @@ def analyze_op_summary_csv(
         total_op_us += dur_us
         total_wait_us += wait_us
 
-        # Existing HCCL timeline accounting: communication summaries plus the
-        # MoE dispatch/combine MIX_AIV kernels (names contain "distribute").
-        is_hccl = is_comm or ("distribute" in op_name.lower())
-        if is_hccl:
+        is_moe_dispatch_combine = not is_comm and "distribute" in op_name.lower()
+        if is_moe_dispatch_combine:
+            moe_dispatch_combine_us += dur_us
+        if is_comm:
             hccl_us += dur_us
             hccl_wait_us += wait_us
 
@@ -740,14 +1052,19 @@ def analyze_op_summary_csv(
         "families": unclassified_families,
     }
 
-    compute_busy_us = max(0.0, wall_span_us - gap_bubble_us - hccl_us)
+    # MoE dispatch/combine are compute-scope KE rows, not comm-bucket rows;
+    # subtracting them here as well would remove them twice from the denominator.
+    compute_busy_us = max(0.0, wall_span_us - gap_bubble_us - comm_us)
     pipe_denom_us = compute_busy_us if compute_busy_us > 0 else max(compute_us, 1e-9)
     hw_breakdown = {
         "pipe_active_scope": "compute_ops_only (communication/HCCL rows excluded from pipe numerators)",
         "pipe_utilization_denominator_us": round(pipe_denom_us, 3),
         "pipe_utilization_denominator_basis": (
-            "compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us"
+            "compute_busy_us = wall_span_us - timeline_gap_us - comm_bucket_busy_us; "
+            "MoE dispatch/combine remain in compute scope and are not subtracted"
         ),
+        "comm_bucket_busy_us": round(comm_us, 3),
+        "moe_dispatch_combine_compute_us": round(moe_dispatch_combine_us, 3),
         "compute_op_duration_us": round(compute_us, 3),
         # Overlapping intra-op pipe utilization (relative to compute-busy wall)
         "aic_active_us": round(aic_us, 3),
@@ -762,8 +1079,8 @@ def analyze_op_summary_csv(
         "aiv_time_us": round(aiv_time_us, 3),
         "intra_op_pipe_util_pct": {
             "denominator": (
-                "compute_busy_us = wall_span_us - timeline_gap_us - hccl_busy_us "
-                "(communication rows excluded from active-time numerators)"
+                "compute_busy_us = wall_span_us - timeline_gap_us - comm_bucket_busy_us; "
+                "comm rows excluded, MoE dispatch/combine retained in compute scope"
             ),
             "denominator_us": round(pipe_denom_us, 3),
             "aic_pct": _pct(aic_us, pipe_denom_us),
@@ -779,29 +1096,44 @@ def analyze_op_summary_csv(
         "hccl_total_us": round(hccl_us, 3),
         "hccl_wait_us": round(hccl_wait_us, 3),
         "hccl_share_pct": _pct(hccl_us, wall_denom_us),
-        "hccl_total_includes_distribute_moe": True,
+        "hccl_total_includes_distribute_moe": False,
+        "moe_dispatch_combine_scope": "KE compute; included in pipe denominator and compute numerators",
         "timeline_partition_us": {
             "denominator": "wall_span_us (non-overlapping wall-clock partition)",
             "compute_busy_us": round(compute_busy_us, 3),
+            "comm_bucket_busy_us": round(comm_us, 3),
             "hccl_busy_us": round(hccl_us, 3),
+            "moe_dispatch_combine_compute_us": round(moe_dispatch_combine_us, 3),
             "inter_op_gap_us": round(gap_bubble_us, 3),
         },
     }
 
     total_wall_ms = wall_span_us / 1000.0
     measured_step_ms = (wall_span_us / steps) / 1000.0
-    sol = compute_a3_sol_lower_bound(context_tier=context_tier, config=sol_config)
-    sol_efficiency_pct = (
-        (sol.sol_lower_bound_ms / measured_step_ms) * 100.0 if measured_step_ms > 0 else 0.0
+    is_decode = analysis_phase == "decode"
+    sol = compute_a3_sol_lower_bound(context_tier=context_tier, config=sol_config) if is_decode else None
+    sol_efficiency_pct = None
+    if sol is not None:
+        sol_efficiency_pct = (
+            (sol.sol_lower_bound_ms / measured_step_ms) * 100.0
+            if measured_step_ms > 0
+            else 0.0
+        )
+    exceeds_sol = (
+        measured_step_ms < sol.sol_lower_bound_ms * 0.95 if sol is not None else None
     )
-    exceeds_sol = measured_step_ms < sol.sol_lower_bound_ms * 0.95
     is_mock = resolved_mode == "mock"
+    sol_na_reason = None if is_decode else (
+        "The A3SOLConfig model is a batch=1 decode HBM/communication bound. "
+        "Prefill is chunk-shaped and compute-bound; a prefill FLOPs SOL is not implemented."
+    )
 
     return {
         "mode": resolved_mode,
+        "analysis_phase": analysis_phase,
         "evidence_class": "synthetic_mock" if is_mock else "hardware_npu",
         "hardware_verified": not is_mock,
-        "approvable": False if is_mock else (not exceeds_sol),
+        "approvable": False if is_mock or not is_decode else (not exceeds_sol),
         "source_csv": str(path),
         "csv_encoding": detected_encoding,
         "steps": steps,
@@ -820,9 +1152,23 @@ def analyze_op_summary_csv(
         "comm_breakdown": comm_breakdown,
         "unclassified_breakdown": unclassified_breakdown,
         "draft_stream_detection": draft_info,
+        "classification_contract": {
+            "layer_ordinal": (
+                "Zero-based recurring 40-layer ordinal from per-stream/operator-shape "
+                "time order; not an absolute model layer id."
+            ),
+            "confidence": (
+                "Shape-only matmul matches are medium; a recurring layer ordinal "
+                "raises them to high. Unmatched rows remain unclassified."
+            ),
+            "mhc_assignment": "MhcPreSinkhornV2 and MhcPost are assigned to KD, not a separate block.",
+            "rules": _finalize_classification_rules(classification_rules, steps),
+        },
         "hardware_breakdown": hw_breakdown,
-        "a3_sol": sol.to_dict(),
-        "sol_efficiency_pct": round(sol_efficiency_pct, 2),
+        "a3_sol": sol.to_dict() if sol is not None else None,
+        "sol_status": "available" if is_decode else "not_applicable",
+        "sol_not_applicable_reason": sol_na_reason,
+        "sol_efficiency_pct": round(sol_efficiency_pct, 2) if sol_efficiency_pct is not None else None,
         "exceeds_physical_sol": exceeds_sol,
     }
 
@@ -835,6 +1181,24 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         else "> **[HARDWARE NPU — HARDWARE VERIFIED]**"
     )
     dedup = summary.get("dedup", {})
+    a3_sol = summary.get("a3_sol")
+    if a3_sol is not None:
+        sol_header = [
+            f"- **Analysis Phase**: `{summary.get('analysis_phase', 'decode')}`",
+            f"- **Per-Step Decode Span**: `{summary['measured_step_ms']:.4f} ms` "
+            f"(total trace wall span: `{summary['wall_span_us']:.1f} us` / `{summary.get('steps', 1)}` steps)",
+            f"- **Context Tier**: `{a3_sol['context_tier']}` (`{a3_sol['context_len']}` tokens)",
+            f"- **Atlas 800T A3 16-Die SOL Lower Bound**: `{a3_sol['sol_lower_bound_ms']:.4f} ms` "
+            f"(Non-overlapped roof: `{a3_sol['sol_non_overlapped_ms']:.4f} ms`)",
+            f"- **Achieved SOL Efficiency**: `{summary['sol_efficiency_pct']:.2f}%`",
+        ]
+    else:
+        sol_header = [
+            f"- **Analysis Phase**: `{summary.get('analysis_phase', 'prefill')}`",
+            f"- **Per-Step Prefill Span**: `{summary['measured_step_ms']:.4f} ms`",
+            "- **Achieved SOL Efficiency**: `N/A`",
+            f"- **Reason**: {summary.get('sol_not_applicable_reason', 'Decode SOL is not applicable to prefill.')}",
+        ]
     lines: List[str] = [
         "# Atlas 800T A3 (16 Dies) msprof & SOL Analysis Report",
         "",
@@ -851,12 +1215,7 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         f"`{summary['total_op_duration_us'] / 1000.0:.3f} ms` "
         f"(comm `{summary.get('comm_duration_us', 0.0) / 1000.0:.3f} ms`, "
         f"compute `{summary.get('compute_duration_us', 0.0) / 1000.0:.3f} ms`)",
-        f"- **Per-Step Decode Span**: `{summary['measured_step_ms']:.4f} ms` "
-        f"(total trace wall span: `{summary['wall_span_us']:.1f} us` / `{summary.get('steps', 1)}` steps)",
-        f"- **Context Tier**: `{summary['a3_sol']['context_tier']}` (`{summary['a3_sol']['context_len']}` tokens)",
-        f"- **Atlas 800T A3 16-Die SOL Lower Bound**: `{summary['a3_sol']['sol_lower_bound_ms']:.4f} ms` "
-        f"(Non-overlapped roof: `{summary['a3_sol']['sol_non_overlapped_ms']:.4f} ms`)",
-        f"- **Achieved SOL Efficiency**: `{summary['sol_efficiency_pct']:.2f}%`",
+        *sol_header,
         "",
         "## 1. Per-Block Time Breakdown (Dedup Total Share)",
         "",
@@ -906,6 +1265,21 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
     else:
         lines.append("| _(none)_ | 0 | 0.00 | 0.00 | 0.00% | 0.00% |")
 
+    rule_rows = summary.get("classification_contract", {}).get("rules", {})
+    lines.extend([
+        "",
+        "### 1d. Classification Rule Audit",
+        "",
+        "| Rule | Block | Ops | Duration (us) | Confidence |",
+        "|---|---|---:|---:|---|",
+    ])
+    for rule_id, stats in rule_rows.items():
+        confidence = ",".join(f"{k}:{v}" for k, v in stats["confidence_counts"].items())
+        lines.append(
+            f"| `{rule_id}` | `{stats['block']}` | {stats['op_count']} | "
+            f"{stats['duration_us']:.2f} | {confidence} |"
+        )
+
     hw = summary["hardware_breakdown"]
     lines.extend(
         [
@@ -931,21 +1305,32 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
             f"| Pipe Bubble (max(wait={hw.get('task_wait_us', 0.0):.1f}, gap={hw.get('timeline_gap_us', 0.0):.1f})) | {hw['pipe_bubble_us']:.2f} | {hw['pipe_bubble_pct']:.2f}% |",
             f"| HCCL Comm Total (Wait={hw['hccl_wait_us']:.1f} us) | {hw['hccl_total_us']:.2f} | {hw['hccl_share_pct']:.2f}% |",
             "",
-            "## 3. Atlas 800T A3 16-Die SOL Assumptions",
-            "",
-            f"- Aggregate HBM BW: `{summary['a3_sol']['aggregate_hbm_bw_gbps']:.1f} GB/s` "
-            f"(`{summary['a3_sol']['assumptions']['num_dies']}` Dies x "
-            f"`{summary['a3_sol']['assumptions']['per_die_hbm_bw_gbps']:.1f} GB/s`)",
-            f"- Weight HBM Floor: `{summary['a3_sol']['t_weight_hbm_ms']:.4f} ms` "
-            f"(`{summary['a3_sol']['weight_read_gb']:.2f} GB` active weights/step)",
-            f"- KV Cache HBM Floor: `{summary['a3_sol']['t_kv_hbm_ms']:.4f} ms` "
-            f"(`{summary['a3_sol']['kv_read_gb']:.4f} GB` KV read/step)",
-            f"- HCCS/HCCL Comm Floor: `{summary['a3_sol']['t_comm_ms']:.4f} ms` "
-            f"(`{summary['a3_sol']['assumptions']['comm_volume_mb_per_step']} MB` @ "
-            f"`{summary['a3_sol']['assumptions']['hccs_eff_comm_bw_gbps']} GB/s`)",
-            f"- Fixed Launch Overhead Floor: `{summary['a3_sol']['fixed_launch_overhead_ms']:.4f} ms`",
         ]
     )
+    if a3_sol is not None:
+        lines.extend([
+            "",
+            "## 3. Atlas 800T A3 16-Die Decode SOL Assumptions",
+            "",
+            f"- Aggregate HBM BW: `{a3_sol['aggregate_hbm_bw_gbps']:.1f} GB/s` "
+            f"(`{a3_sol['assumptions']['num_dies']}` Dies x "
+            f"`{a3_sol['assumptions']['per_die_hbm_bw_gbps']:.1f} GB/s`)",
+            f"- Weight HBM Floor: `{a3_sol['t_weight_hbm_ms']:.4f} ms` "
+            f"(`{a3_sol['weight_read_gb']:.2f} GB` active weights/step)",
+            f"- KV Cache HBM Floor: `{a3_sol['t_kv_hbm_ms']:.4f} ms` "
+            f"(`{a3_sol['kv_read_gb']:.4f} GB` KV read/step)",
+            f"- HCCS/HCCL Comm Floor: `{a3_sol['t_comm_ms']:.4f} ms` "
+            f"(`{a3_sol['assumptions']['comm_volume_mb_per_step']} MB` @ "
+            f"`{a3_sol['assumptions']['hccs_eff_comm_bw_gbps']} GB/s`)",
+            f"- Fixed Launch Overhead Floor: `{a3_sol['fixed_launch_overhead_ms']:.4f} ms`",
+        ])
+    else:
+        lines.extend([
+            "",
+            "## 3. Prefill SOL Status",
+            "",
+            "N/A: no prefill FLOPs SOL is implemented; the decode HBM/communication model is not reused.",
+        ])
     return "\n".join(lines) + "\n"
 
 
@@ -970,10 +1355,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Context length tier (1K, 8K, 32K, 128K) for SOL calculation.",
     )
     parser.add_argument(
+        "--phase",
+        choices=("auto", "decode", "prefill"),
+        default="auto",
+        help="Analysis phase; auto recognizes 'prefill' in the CSV filename. Prefill SOL is N/A.",
+    )
+    parser.add_argument(
         "--steps",
         type=int,
         default=1,
-        help="Number of decode steps captured in the msprof CSV (normalizes wall span to per-step).",
+        help="Number of decode steps or prefill captures (normalizes wall span per capture).",
     )
     parser.add_argument(
         "--mode",
@@ -1003,6 +1394,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         context_tier=args.context,
         steps=args.steps,
         mode=args.mode,
+        phase=args.phase,
         sol_config=sol_cfg,
     )
     md = render_markdown_report(summary)

@@ -5,7 +5,9 @@ resident_ab, tiered_gate, npu_queue, and msprof_sol.
 from __future__ import annotations
 
 import _thread
+import csv
 import gc
+import io
 import json
 import marshal
 import os
@@ -324,39 +326,32 @@ def test_msprof_sol_parses_sample_csv_and_computes_a3_16die_sol(tmp_path: Path) 
 
 
 def _write_synthetic_op_summary(path: Path, op_rows: list) -> None:
-    header = (
-        "Device_id,Task ID,Stream ID,Op Name,OP Type,Task Type,Task Start Time(us),"
-        "Task Duration(us),Task Wait Time(us),aicore_time(us),aiv_time(us),"
-        "aic_mac_ratio,aiv_vec_ratio,aic_mte2_ratio,aiv_mte2_ratio,"
-        "aic_mte3_ratio,aiv_mte3_ratio,Output Shapes"
-    )
-    lines = [header]
-    for r in op_rows:
-        lines.append(
-            ",".join(
-                [
-                    str(r.get("device", "0")),
-                    str(r.get("task_id", "N/A")),
-                    str(r.get("stream", "83")),
-                    str(r["name"]),
-                    str(r["op_type"]),
-                    str(r["task_type"]),
-                    str(r["start"]),
-                    str(r["duration"]),
-                    str(r.get("wait", 0.0)),
-                    str(r.get("aicore_time", "")),
-                    str(r.get("aiv_time", "")),
-                    str(r.get("aic_mac_ratio", 0.0)),
-                    str(r.get("aiv_vec_ratio", 0.0)),
-                    str(r.get("aic_mte2_ratio", 0.0)),
-                    str(r.get("aiv_mte2_ratio", 0.0)),
-                    str(r.get("aic_mte3_ratio", 0.0)),
-                    str(r.get("aiv_mte3_ratio", 0.0)),
-                    str(r.get("output_shapes", "")),
-                ]
-            )
-        )
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    fields = [
+        "device", "task_id", "stream", "name", "op_type", "task_type", "start",
+        "duration", "wait", "aicore_time", "aiv_time", "aic_mac_ratio",
+        "aiv_vec_ratio", "aic_mte2_ratio", "aiv_mte2_ratio", "aic_mte3_ratio",
+        "aiv_mte3_ratio", "input_shapes", "output_shapes",
+    ]
+    header = [
+        "Device_id", "Task ID", "Stream ID", "Op Name", "OP Type", "Task Type",
+        "Task Start Time(us)", "Task Duration(us)", "Task Wait Time(us)",
+        "aicore_time(us)", "aiv_time(us)", "aic_mac_ratio", "aiv_vec_ratio",
+        "aic_mte2_ratio", "aiv_mte2_ratio", "aic_mte3_ratio", "aiv_mte3_ratio",
+        "Input Shapes", "Output Shapes",
+    ]
+    defaults = {
+        "device": "0", "task_id": "N/A", "stream": "83", "wait": 0.0,
+        "aicore_time": "", "aiv_time": "", "aic_mac_ratio": 0.0,
+        "aiv_vec_ratio": 0.0, "aic_mte2_ratio": 0.0, "aiv_mte2_ratio": 0.0,
+        "aic_mte3_ratio": 0.0, "aiv_mte3_ratio": 0.0, "input_shapes": "",
+        "output_shapes": "",
+    }
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(header)
+    for row in op_rows:
+        writer.writerow([row.get(field, defaults.get(field, "")) for field in fields])
+    path.write_text(output.getvalue(), encoding="utf-8")
 
 
 def test_msprof_sol_hccl_dedup_comm_split_and_pipe_scope(tmp_path: Path) -> None:
@@ -595,9 +590,9 @@ def test_msprof_sol_draft_stream_lm_head_and_unclassified_families(tmp_path: Pat
     assert summary["draft_stream_detection"]["main_stream"] == "83"
     assert summary["draft_stream_detection"]["draft_streams"] == ["77"]
 
-    # KA keeps only the 16 target-stream Attention ops; draft stream -> KDH.
-    assert bd["KA"]["op_count"] == 16
-    assert bd["KA"]["duration_us"] == 160.0
+    # Target attention plus rotary glue -> KA; draft stream -> KDH.
+    assert bd["KA"]["op_count"] == 17
+    assert bd["KA"]["duration_us"] == 185.0
     # Draft stream: 3 core ops (20+25+15) + draft LM head (50) + markov (30) = 140 us.
     assert bd["KDH"]["op_count"] == 5
     assert bd["KDH"]["duration_us"] == 140.0
@@ -609,14 +604,94 @@ def test_msprof_sol_draft_stream_lm_head_and_unclassified_families(tmp_path: Pat
     assert bd["KT"]["duration_us"] == 20.0
     assert bd["KE"]["op_count"] == 0
     assert bd["KM"]["op_count"] == 0
+    assert bd["KD"]["op_count"] == 1 and bd["KD"]["duration_us"] == 40.0
 
     families = summary["unclassified_breakdown"]["families"]
-    assert families["mhc"]["op_count"] == 1 and families["mhc"]["duration_us"] == 40.0
     assert families["matmul"]["op_count"] == 1 and families["matmul"]["duration_us"] == 60.0
-    assert families["attention_glue"]["duration_us"] == 25.0
+    assert "mhc" not in families and "attention_glue" not in families
     assert families["vector_glue"]["duration_us"] == 15.0
     assert families["cpu_glue"]["duration_us"] == 12.0
-    assert summary["unclassified_breakdown"]["duration_us"] == 152.0
+    assert summary["unclassified_breakdown"]["duration_us"] == 87.0
+    rules = summary["classification_contract"]["rules"]
+    assert rules["name.mhc_residual"]["block"] == "KD"
+    assert rules["name.attention_glue"]["block"] == "KA"
+
+
+def test_msprof_sol_shape_and_layer_rules_leave_unknown_matmul_unclassified(tmp_path: Path) -> None:
+    csv_path = tmp_path / "synthetic_shape_rules.csv"
+    rows = []
+    shape_cases = [
+        ("4,5120;1280,5120", "4,1280", "KA", "shape.ka.qkv_hidden_to_latent"),
+        ("2,5120;144,320,16,32;4608;2", "2,4608", "KM", "shape.km.shared_expert_up"),
+        ("2,5120;384,5120", "2,384", "KE", "shape.ke.router_gate"),
+    ]
+    for case_index, (input_shapes, output_shapes, _, _) in enumerate(shape_cases):
+        for layer in range(40):
+            rows.append({
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+                "op_type": "MatMulV2",
+                "task_type": "AI_CORE",
+                "start": 1000 + case_index * 1000 + layer * 10,
+                "duration": 2,
+                "input_shapes": input_shapes,
+                "output_shapes": output_shapes,
+            })
+    rows.append({
+        "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+        "op_type": "MatMulV2",
+        "task_type": "AI_CORE",
+        "start": 5000,
+        "duration": 7,
+        "input_shapes": "4,6144;25600,6144",
+        "output_shapes": "4,25600",
+    })
+    _write_synthetic_op_summary(csv_path, rows)
+    summary = msprof_sol.analyze_op_summary_csv(csv_path, mode="npu")
+    for _, _, block, rule_id in shape_cases:
+        assert summary["block_breakdown"][block]["op_count"] == 40
+        rule = summary["classification_contract"]["rules"][rule_id]
+        assert rule["confidence_counts"] == {"high": 40}
+        assert rule["matched_layer_ordinals"] == list(range(40))
+    assert summary["unclassified_breakdown"]["families"]["matmul"]["duration_us"] == 7.0
+    fallback = summary["classification_contract"]["rules"]["fallback.unclassified.matmul"]
+    assert fallback["confidence_counts"] == {"unassigned": 1}
+
+
+def test_msprof_sol_pipe_denominator_does_not_double_subtract_moe_dispatch(tmp_path: Path) -> None:
+    csv_path = tmp_path / "synthetic_pipe_denominator.csv"
+    _write_synthetic_op_summary(
+        csv_path,
+        [
+            {
+                "stream": "N/A", "name": "hcom_allReduce__0_1",
+                "op_type": "hcom_allReduce_", "task_type": "COMMUNICATION",
+                "start": 1000, "duration": 100,
+            },
+            {
+                "name": "MoeDistributeDispatchV2", "op_type": "MoeDistributeDispatchV2",
+                "task_type": "MIX_AIV", "start": 1100, "duration": 50,
+            },
+            {
+                "name": "RmsNorm", "op_type": "RmsNorm",
+                "task_type": "AI_VECTOR_CORE", "start": 1150, "duration": 50,
+            },
+            {
+                "name": "aclnnMatmul_MatMulCommon_MatMulV2", "op_type": "MatMulV2",
+                "task_type": "AI_CORE", "start": 1200, "duration": 100,
+                "input_shapes": "4,6144;25600,6144", "output_shapes": "4,25600",
+            },
+        ],
+    )
+    summary = msprof_sol.analyze_op_summary_csv(csv_path, mode="npu")
+    hw = summary["hardware_breakdown"]
+    assert summary["compute_duration_us"] == 200.0
+    assert summary["comm_duration_us"] == 100.0
+    assert hw["pipe_utilization_denominator_us"] == 200.0
+    assert hw["comm_bucket_busy_us"] == 100.0
+    assert hw["moe_dispatch_combine_compute_us"] == 50.0
+    assert hw["hccl_total_us"] == 100.0
+    assert hw["hccl_total_includes_distribute_moe"] is False
+    assert "not subtracted" in hw["pipe_utilization_denominator_basis"]
 
 
 def test_msprof_sol_prefill_like_single_stream_has_no_draft_or_comm_double_count(tmp_path: Path) -> None:
@@ -674,6 +749,12 @@ def test_msprof_sol_prefill_like_single_stream_has_no_draft_or_comm_double_count
     assert summary["block_breakdown"]["KH"]["op_count"] == 1
     assert summary["comm_duration_us"] == 500.0
     assert summary["compute_duration_us"] == 150.0
+    assert summary["analysis_phase"] == "prefill"
+    assert summary["a3_sol"] is None
+    assert summary["sol_status"] == "not_applicable"
+    assert summary["sol_efficiency_pct"] is None
+    assert summary["exceeds_physical_sol"] is None
+    assert "N/A" in msprof_sol.render_markdown_report(summary)
     # Comm AivKernel mte2 (400 * 0.8 = 320 us) must be excluded from pipe stats.
     hw = summary["hardware_breakdown"]
     assert hw["mte2_active_us"] < 100.0
