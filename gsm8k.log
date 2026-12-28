@@ -1,0 +1,9 @@
+1319 examples (single-shot)  |  3467.1s  |  117 tok/s  |  405K tokens
+
+* score                =  95.91%
+  stop_rate            =  98.64%
+  truncated_rate       =  1.36%  [warn: hitting max_tokens]
+  error_rate           =  0.00%
+  avg_input_tokens     =  256.2 tokens
+  avg_output_tokens    =  306.9 tokens
+  avg_thinking_tokens  =  184.9 tokens
