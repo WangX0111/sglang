@@ -538,16 +538,20 @@
         display: none;
       }
       .pipeline {
-        overflow: auto;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 13px 4px;
+        padding: 12px 6px;
       }
       .wire {
-        min-width: 13px;
+        display: none;
       }
+
       .spark {
         width: 36%;
       }
     }
-    @media (max-width: 700px) {
+    @media (max-width: 760px) {
       header {
         flex-wrap: wrap;
         height: auto;
@@ -609,15 +613,6 @@
       .plot {
         height: 210px;
       }
-      .pipeline {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 13px 4px;
-        padding: 12px 6px;
-      }
-      .wire {
-        display: none;
-      }
       .pipeline button {
         font-size: 11px;
         gap: 3px;
@@ -644,6 +639,57 @@
         display: flex;
       }
     }
+    :lang(en) .pipeline button {
+      font-size: 12px;
+    }
+    @media (max-width: 1280px) {
+      :lang(en) .pipeline em {
+        display: none;
+      }
+    }
+    @media (max-width: 960px) {
+      header {
+        gap: 12px;
+      }
+      :lang(en) nav {
+        gap: 8px;
+        font-size: 13px;
+      }
+    }
+    @media (max-width: 760px) {
+      :lang(en) .pipeline button {
+        font-size: 11px;
+      }
+    }
+    @media (max-width: 480px) {
+      .brand {
+        font-size: 17px;
+        gap: 4px;
+      }
+      header .right {
+        gap: 5px;
+      }
+      header .demo {
+        font-size: 10px;
+        padding: 4px 6px;
+      }
+      .choice {
+        flex-wrap: wrap;
+      }
+      .hero > div > .row {
+        flex-wrap: wrap;
+      }
+      :lang(en) .tabs {
+        gap: 9px;
+      }
+      :lang(en) .pipeline button {
+        white-space: normal;
+        text-align: left;
+      }
+      .circle {
+        flex-shrink: 0;
+      }
+    }
   </style>
   <div>
     <header>
@@ -654,14 +700,19 @@
         ><span>Ascend <b>RSI</b></span>
       </div>
       <nav>
-        <button class="on" onclick="window.scrollTo(0, 0)">进化观测台</button
-        ><button onclick="models()">模型对比</button
-        ><button onclick="gates()">验收报告</button>
+        <button id="home" class="on" onclick="window.scrollTo(0, 0)"></button>
+        <button id="compare" onclick="models()"></button>
+        <button id="report" onclick="gates()"></button>
       </nav>
       <div class="row right">
-        <small class="version">Skill v9.0.1　</small
-        ><span class="demo"><i class="dot"></i>模拟数据</span
-        ><button class="icon" id="full" aria-label="全屏"></button>
+        <small class="version">Skill v9.0.1</small>
+        <span class="demo"><i class="dot"></i><span id="demo"></span></span>
+        <button
+          id="lang"
+          class="icon"
+          onclick="location.hash = english ? 'zh' : 'en'"
+        ></button>
+        <button class="icon" id="full"></button>
       </div>
     </header>
   </div>
@@ -701,59 +752,157 @@
         ? document.exitFullscreen()
         : document.documentElement.requestFullscreen();
 
-    const runs = [
-      ["Qwen3-235B-A22B", "A3 × 8", "BF16", 18320, 820, 1, 24, "优化中"],
-      ["DeepSeek-V3.2", "A3 × 16", "W8A8", 21580, 1050, 1.16, 25, "已验收"],
-      ["GLM-4.7", "A5 × 8", "BF16", 24760, 1170, 0.78, 14, "调优中"],
-    ];
-    const stages = [
-      "环境准备",
-      "模型分析",
-      "模型适配",
-      "基线建立",
-      "瓶颈诊断",
-      "特性优化",
-      "深度优化",
-      "最终验收",
-    ];
+    let english, runs, stages, desc, names, filters;
+    const tr = (zh, en) => (english ? en : zh);
     const ids = ["E0", "S1", "S2", "S3", "S3.5", "S4", "S5", "S6"];
-    const desc = [
-      "检查容器、权重与依赖版本",
-      "核对模型结构、精度与可用算子",
-      "加载完整权重并验证首次真实回答",
-      "建立 Prefill 与 Decode 独立基线",
-      "分析计算、通信和调度耗时",
-      "验证特性启用情况，按相同负载复测",
-      "优化关键路径，搜索满足延迟约束的吞吐上限",
-      "检查 G1–G4 和最终交付配置",
-    ];
-    const names = [
-      "建立性能基线",
-      "调整张量并行策略",
-      "优化 KV Cache 布局",
-      "调整分块大小",
-      "切换 Attention 后端",
-      "启用图回放",
-      "扩大捕获范围",
-      "优化调度批次",
-      "调整预填充分块",
-      "开启推测解码",
-      "调整草稿长度",
-      "启用多流执行",
-      "重叠通信与计算",
-      "优化专家并行",
-      "调整路由分组",
-      "优化 AllReduce",
-      "融合归一化算子",
-      "合并访存操作",
-      "优化 MoE 路由",
-      "调整缓存分配",
-      "融合旋转位置编码",
-      "减少主机同步",
-      "优化算子分发",
-      "融合专家计算",
-      "优化通信流水线",
-    ];
+    function setLanguage() {
+      english = location.hash === "#en";
+      document.documentElement.lang = english ? "en" : "zh-CN";
+      $("home").textContent = tr("进化观测台", "Observatory");
+      document.title = "Ascend RSI · " + $("home").textContent;
+      $("compare").textContent = tr("模型对比", "Compare models");
+      $("report").textContent = tr("验收报告", "Verification");
+      $("demo").textContent = tr("模拟数据", "Simulated");
+      $("lang").textContent = tr("EN", "中文");
+      $("full").setAttribute("aria-label", tr("全屏", "Full screen"));
+      filters = tr(
+        ["全部事件", "优化采纳", "试验回退", "阶段进展"],
+        ["All events", "Accepted", "Rolled back", "Progress"],
+      );
+      runs = [
+        [
+          "Qwen3-235B-A22B",
+          "A3 × 8",
+          "BF16",
+          18320,
+          820,
+          1,
+          24,
+          tr("优化中", "Optimizing"),
+        ],
+        [
+          "DeepSeek-V3.2",
+          "A3 × 16",
+          "W8A8",
+          21580,
+          1050,
+          1.16,
+          25,
+          tr("已验收", "Verified"),
+        ],
+        [
+          "GLM-4.7",
+          "A5 × 8",
+          "BF16",
+          24760,
+          1170,
+          0.78,
+          14,
+          tr("调优中", "Tuning"),
+        ],
+      ];
+      stages = tr(
+        [
+          "环境准备",
+          "模型分析",
+          "模型适配",
+          "基线建立",
+          "瓶颈诊断",
+          "特性优化",
+          "深度优化",
+          "最终验收",
+        ],
+        [
+          "Setup",
+          "Analysis",
+          "Adaptation",
+          "Baseline",
+          "Diagnosis",
+          "Features",
+          "Tuning",
+          "Validation",
+        ],
+      );
+      desc = tr(
+        [
+          "检查容器、权重与依赖版本",
+          "核对模型结构、精度与可用算子",
+          "加载完整权重并验证首次真实回答",
+          "建立 Prefill 与 Decode 独立基线",
+          "分析计算、通信和调度耗时",
+          "验证特性启用情况，按相同负载复测",
+          "优化关键路径，搜索满足延迟约束的吞吐上限",
+          "检查 G1–G4 和最终交付配置",
+        ],
+        [
+          "Check the container, model weights and dependency versions.",
+          "Review the architecture, precision and available operators.",
+          "Load all weights and verify the first response.",
+          "Establish separate prefill and decode baselines.",
+          "Measure time spent on compute, communication and scheduling.",
+          "Verify that each feature is active and retest at the same load.",
+          "Optimize the critical path and find the highest throughput within the latency limit.",
+          "Verify G1\u2013G4 and the final launch settings.",
+        ],
+      );
+      names = tr(
+        [
+          "建立性能基线",
+          "调整张量并行策略",
+          "优化 KV Cache 布局",
+          "调整分块大小",
+          "切换 Attention 后端",
+          "启用图回放",
+          "扩大捕获范围",
+          "优化调度批次",
+          "调整预填充分块",
+          "开启推测解码",
+          "调整草稿长度",
+          "启用多流执行",
+          "重叠通信与计算",
+          "优化专家并行",
+          "调整路由分组",
+          "优化 AllReduce",
+          "融合归一化算子",
+          "合并访存操作",
+          "优化 MoE 路由",
+          "调整缓存分配",
+          "融合旋转位置编码",
+          "减少主机同步",
+          "优化算子分发",
+          "融合专家计算",
+          "优化通信流水线",
+        ],
+        [
+          "Establish the baseline",
+          "Tune tensor parallelism",
+          "Optimize the KV cache layout",
+          "Adjust chunk size",
+          "Switch attention backends",
+          "Enable graph replay",
+          "Expand graph capture coverage",
+          "Tune scheduler batches",
+          "Tune prefill chunk size",
+          "Enable speculative decoding",
+          "Adjust draft length",
+          "Enable multiple streams",
+          "Overlap communication and compute",
+          "Tune expert parallelism",
+          "Adjust routing groups",
+          "Optimize AllReduce",
+          "Fuse normalization operators",
+          "Coalesce memory accesses",
+          "Optimize MoE routing",
+          "Tune cache allocation",
+          "Fuse rotary position embeddings",
+          "Reduce host synchronization",
+          "Optimize operator dispatch",
+          "Fuse expert computation",
+          "Pipeline communication",
+        ],
+      );
+      render();
+    }
     const gains = [
       0, 0.09, 0.13, -0.04, 0.24, 0.33, -0.06, 0.32, 0.42, 0.48, -0.03, 0.51,
       0.61, 0.67, -0.05, 0.75, 0.64, 0.71, 0.86, -0.02, 0.77, 0.93, 0.82, 0.99,
@@ -768,7 +917,7 @@
       t = 27,
       metric = 0,
       tab = 0,
-      filter = "全部事件",
+      filter = 0,
       timer = null,
       speed = 1,
       replay = false;
@@ -801,9 +950,9 @@
           (j * 143) / Math.max(i, 1),
           58 - (ratio(j, p) - 1) * 38,
         ]);
-      return `<div class="panel kpi" style="--accent:${c}"><div class="between"><div class="row"><b class="accent">${icon(p ? "bolt" : "layers")} ${phases[p]}</b><small>${p ? "输出" : "输入"}吞吐</small></div><span class="gain">${i < 0 ? "—" : icon("up") + " " + mult(ratio(i, p))}</span></div>
+      return `<div class="panel kpi" style="--accent:${c}"><div class="between"><div class="row"><b class="accent">${icon(p ? "bolt" : "layers")} ${phases[p]}</b><small>${p ? tr("输出吞吐", "Output") : tr("输入吞吐", "Input")}</small></div><span class="gain">${i < 0 ? "—" : icon("up") + " " + mult(ratio(i, p))}</span></div>
  <div class="metric"><strong>${i < 0 ? "—" : fmt(rate(i, p))}</strong><small>tok/s</small></div>
- <small>基线 ${i < 0 ? "—" : fmt(run()[3 + p])}　·　${p ? "TPOT" : "TTFT"} p95 <span class="accent">${i < 0 ? "—" : latency(i, p) + (p ? " ms" : " s")}</span></small>
+ <small>${tr("基线", "Baseline")} ${i < 0 ? "—" : fmt(run()[3 + p])}　·　${p ? "TPOT" : "TTFT"} p95 <span class="accent">${i < 0 ? "—" : latency(i, p) + (p ? " ms" : " s")}</span></small>
  ${i < 1 ? "" : `<svg class="spark" viewBox="0 0 150 66" preserveAspectRatio="none"><defs><linearGradient id="s${p}" x2="0" y2="1"><stop stop-color="${c}" stop-opacity=".28"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></linearGradient></defs><path fill="url(#s${p})" d="M${data.join(" L")} V66 H0Z"/><polyline points="${data.join(" ")}" stroke="${c}" fill="none" stroke-width="2"/><circle cx="143" cy="${data.at(-1)[1]}" r="3" fill="${c}"/></svg>`}</div>`;
     }
     function render() {
@@ -811,16 +960,24 @@
         s = stage(t),
         i = round();
       $("app").innerHTML =
-        `<section class="between hero"><div><div class="row"><button class="title" onclick="models()">${r[0]} ${icon("down", 21)}</button>${badge(replay ? (timer ? "回放中" : "已暂停") : r[7])}</div><div class="meta">Ascend ${r[1]}　 ·　 ${r[2]}　 ·　 SGLang　 ·　 RUN-00${model + 1}</div></div>
- <div class="row"><span class="row clock">${icon("time")} ${time(t)}</span><button class="primary" onclick="toggle()">${icon(timer ? "pause" : "play", 15)} ${timer ? "暂停回放" : replay ? "继续回放" : "进化回放"}</button></div></section>
- ${replay ? `<div class="replay"><span>${t + 1} / ${end() + 1}</span><input aria-label="回放位置" type="range" min="0" max="${end()}" value="${t}" onchange="seek(+this.value)"><button class="outline" onclick="speed=speed===4?1:speed*2;if(timer)play();render()">${speed}×</button><button onclick="seek(end())">退出回放</button></div>` : ""}
+        `<section class="between hero"><div><div class="row"><button class="title" onclick="models()">${r[0]} ${icon("down", 21)}</button>${badge(replay ? (timer ? tr("回放中", "Replaying") : tr("已暂停", "Paused")) : r[7])}</div><div class="meta">Ascend ${r[1]}　 ·　 ${r[2]}　 ·　 SGLang　 ·　 RUN-00${model + 1}</div></div>
+ <div class="row"><span class="row clock">${icon("time")} ${time(t)}</span><button class="primary" onclick="toggle()">${icon(timer ? "pause" : "play", 15)} ${timer ? tr("暂停回放", "Pause") : replay ? tr("继续回放", "Resume") : tr("进化回放", "Replay")}</button></div></section>
+ ${replay ? `<div class="replay"><span>${t + 1} / ${end() + 1}</span><input aria-label="${tr("回放位置", "Replay position")}" type="range" min="0" max="${end()}" value="${t}" onchange="seek(+this.value)"><button class="outline" onclick="speed=speed===4?1:speed*2;if(timer)play();render()">${speed}×</button><button onclick="seek(end())">${tr("退出回放", "Exit replay")}</button></div>` : ""}
  <div class="pipeline panel">${stages.map((v, j) => `${j ? '<span class="wire ' + (j > s ? "off" : "") + '"></span>' : ""}<button onclick="showStage(${j})" class="${j < s || s === 7 ? "" : j === s ? "current" : "future"}"><span class="circle">${j < s || s === 7 ? icon("check", 14) : j === s ? '<i class="dot"></i>' : ""}</span><em>${ids[j]}</em>${v}</button>`).join("")}</div>
  <div class="grid"><div style="min-width:0"><div class="kpis">${kpi(0) + kpi(1)}</div>
- <section class="panel chart"><div class="between"><h2>性能进化轨迹</h2><div class="seg">${["加速比", "吞吐量", "延迟"].map((v, j) => `<button class="${metric === j ? "on" : ""}" onclick="metric=${j};render()">${v}</button>`).join("")}</div></div>
- <div class="row legend"><span><i style="background:var(--p)"></i>Prefill</span><span><i style="background:var(--d)"></i>Decode</span><small class="right">点击节点查看试验详情</small></div>
- <div class="plot" id="plot"></div><div class="between muted"><span>${["相对基线 · 历史最优", "输入 / 输出 tok/s · 左 / 右轴", "TTFT (s) / TPOT (ms) · 左 / 右轴"][metric]}</span><span>试验轮次 →</span></div></section></div>
- <aside class="panel feed"><div class="between"><h2 class="row"><span class="purple">${icon("pulse", 20)}</span>进化事件流</h2><select aria-label="事件类型" onchange="filter=this.value;events()">${["全部事件", "优化采纳", "试验回退", "阶段进展"].map((v) => "<option " + (filter === v ? "selected" : "") + ">" + v + "</option>").join("")}</select></div><div class="events" id="events"></div></aside></div>
- <section class="panel table"><div class="tabs">${["试验记录", "进化里程碑", "Agent 协作"].map((v, j) => `<button class="${tab === j ? "on" : ""}" onclick="tab=${j};render()">${v}</button>`).join("")}<small class="right">共 ${Math.max(0, i)} 轮　·　采纳 ${gains.slice(1, Math.max(1, i + 1)).filter((x) => x > 0).length} 项</small></div><div class="scroll" id="list"></div></section>`;
+ <section class="panel chart"><div class="between"><h2>${tr("性能进化轨迹", "Performance history")}</h2><div class="seg">${tr(
+   ["加速比", "吞吐量", "延迟"],
+   ["Speedup", "Throughput", "Latency"],
+ )
+   .map(
+     (v, j) =>
+       `<button class="${metric === j ? "on" : ""}" onclick="metric=${j};render()">${v}</button>`,
+   )
+   .join("")}</div></div>
+ <div class="row legend"><span><i style="background:var(--p)"></i>Prefill</span><span><i style="background:var(--d)"></i>Decode</span><small class="right">${tr("点击节点查看试验详情", "Select a point for trial details")}</small></div>
+ <div class="plot" id="plot"></div><div class="between muted"><span>${[tr("相对基线 · 历史最优", "Best vs. baseline"), tr("输入 / 输出 tok/s · 左 / 右轴", "Input / output tok/s · left / right"), tr("TTFT (s) / TPOT (ms) · 左 / 右轴", "TTFT (s) / TPOT (ms) · left / right")][metric]}</span><span>${tr("试验轮次", "Trial")} →</span></div></section></div>
+ <aside class="panel feed"><div class="between"><h2 class="row"><span class="purple">${icon("pulse", 20)}</span>${tr("进化事件流", "Event feed")}</h2><select aria-label="${tr("事件类型", "Event type")}" onchange="filter=this.selectedIndex;events()">${filters.map((v, j) => "<option " + (filter === j ? "selected" : "") + ">" + v + "</option>").join("")}</select></div><div class="events" id="events"></div></aside></div>
+ <section class="panel table"><div class="tabs">${[tr("试验记录", "Trials"), tr("进化里程碑", "Milestones"), tr("Agent 协作", "Agents")].map((v, j) => `<button class="${tab === j ? "on" : ""}" onclick="tab=${j};render()">${v}</button>`).join("")}<small class="right">${tr("共 ", "")}${Math.max(0, i)} ${tr("轮　·　采纳", "trials ·")} ${gains.slice(1, Math.max(1, i + 1)).filter((x) => x > 0).length} ${tr("项", "accepted")}</small></div><div class="scroll" id="list"></div></section>`;
       draw();
       events();
       list();
@@ -832,7 +989,10 @@
         n = round(),
         max = Math.min(24, run()[6]);
       if (n < 0) {
-        el.innerHTML = '<p class="muted">等待 S3 建立基线…</p>';
+        el.innerHTML = tr(
+          '<p class="muted">等待 S3 建立基线…</p>',
+          '<p class="muted">Waiting for the S3 baseline…</p>',
+        );
         return;
       }
       const l = 40,
@@ -938,7 +1098,12 @@
                 "</span>",
             )
             .join("<br>") +
-          (gains[j] < 0 ? "<br>已回退，保留原结果" : "");
+          (gains[j] < 0
+            ? tr(
+                "<br>已回退，保留原结果",
+                "<br>Rolled back to the previous result",
+              )
+            : "");
         $("guide").setAttribute("d", "M" + x(j) + " 12V" + (h - 26));
       };
       el.onpointerleave = () => {
@@ -951,7 +1116,7 @@
     function events() {
       let rows = [];
       function add(n, k, title, body, kind, action, c, offset = 0) {
-        if (filter !== "全部事件" && filter !== kind) return;
+        if (filter !== 0 && filter !== kind) return;
         rows.push(
           `<button class="event" onclick="${action}"><span class="glyph" style="color:${c}">${icon(k, 16)}</span><span style="flex:1"><span class="between"><b>${title}</b><time>${time(n, offset)}</time></span><p>${body}</p></span></button>`,
         );
@@ -964,25 +1129,26 @@
           add(
             n,
             ok ? "check" : "warn",
-            (ok ? "优化采纳" : "试验回退") + " · #" + num(j),
+            filters[ok ? 1 : 2] + " · #" + num(j),
             names[j] +
-              "，" +
+              tr("，", " · ") +
               phases[phase(j)] +
               ' <span style="color:' +
               (ok ? "var(--g)" : "#ffad77") +
               '">' +
               pct(j) +
               "</span>",
-            ok ? "优化采纳" : "试验回退",
+            ok ? 1 : 2,
             "detail(" + j + ")",
             ok ? "var(--g)" : "#ffad77",
           );
           add(
             n,
             "pulse",
-            "性能验证 · #" + num(j),
-            phases[phase(j)] + " 同负载对照测试完成",
-            "阶段进展",
+            tr("性能验证 · #", "Benchmark · #") + num(j),
+            phases[phase(j)] +
+              tr(" 同负载对照测试完成", " comparison complete at matched load"),
+            3,
             "detail(" + j + ")",
             colors[0],
             -42,
@@ -990,9 +1156,9 @@
           add(
             n,
             "code",
-            "实施优化 · #" + num(j),
+            tr("实施优化 · #", "Implementation · #") + num(j),
             names[j],
-            "阶段进展",
+            3,
             "detail(" + j + ")",
             colors[1],
             -175,
@@ -1004,14 +1170,18 @@
             "layers",
             ids[s] + " · " + stages[s],
             desc[s],
-            "阶段进展",
+            3,
             "showStage(" + s + ")",
             colors[1],
             n >= 4 && n < 28 ? -300 : 0,
           );
       }
       $("events").innerHTML =
-        rows.join("") || '<p class="muted">当前进度暂无此类事件</p>';
+        rows.join("") ||
+        tr(
+          '<p class="muted">当前进度暂无此类事件</p>',
+          '<p class="muted">No matching events yet.</p>',
+        );
     }
     function table(head, rows) {
       return (
@@ -1028,13 +1198,18 @@
         s = stage(t);
       if (tab === 2) {
         $("list").innerHTML = table(
-          ["Agent", "职责", "状态"],
+          ["Agent", tr("职责", "Role"), tr("状态", "Status")],
           [
-            ["PM", "阶段验收与决策", 0, 7],
-            ["Environment", "环境准备", 0, 0],
-            ["Architecture", "模型分析", 1, 1],
-            ["Service Owner", "部署与测试", 2, 7],
-            ["Profiler", "性能诊断", 4, 6],
+            [
+              "PM",
+              tr("阶段验收与决策", "Review stages and approve changes"),
+              0,
+              7,
+            ],
+            ["Environment", tr("环境准备", "Prepare the environment"), 0, 0],
+            ["Architecture", tr("模型分析", "Analyze the model"), 1, 1],
+            ["Service Owner", tr("部署与测试", "Deploy and test"), 2, 7],
+            ["Profiler", tr("性能诊断", "Profile performance"), 4, 6],
           ].map(
             ([a, b, f, l]) =>
               "<tr>" +
@@ -1042,10 +1217,13 @@
                 a,
                 b,
                 s < f
-                  ? "待分配"
+                  ? tr("待分配", "Unassigned")
                   : s > l || s === 7
-                    ? "已完成"
-                    : '<span class="green">执行中</span>',
+                    ? tr("已完成", "Complete")
+                    : tr(
+                        '<span class="green">执行中</span>',
+                        '<span class="green">Running</span>',
+                      ),
               ]) +
               "</tr>",
           ),
@@ -1056,24 +1234,27 @@
       for (let j = n; j >= 0; j--) {
         if (tab === 1 && gains[j] < 0) continue;
         rows.push(
-          `<tr class="trial" onclick="detail(${j})">${cells(["#" + num(j), ids[stage(j + 3)], "<button>" + names[j] + "</button>", j ? phases[phase(j)] : "P / D", j ? pct(j) : "—", j ? mult(ratio(j, phase(j))) : "1.00×", j ? (gains[j] > 0 ? '<span class="green">● 采纳</span>' : '<span style="color:#ffad77">↩ 回退</span>') : "基线", icon("next", 14)])}</tr>`,
+          `<tr class="trial" onclick="detail(${j})">${cells(["#" + num(j), ids[stage(j + 3)], "<button>" + names[j] + "</button>", j ? phases[phase(j)] : "P / D", j ? pct(j) : "—", j ? mult(ratio(j, phase(j))) : "1.00×", j ? (gains[j] > 0 ? tr('<span class="green">● 采纳</span>', '<span class="green">● Accepted</span>') : tr('<span style="color:#ffad77">↩ 回退</span>', '<span style="color:#ffad77">↩ Rolled back</span>')) : tr("基线", "Baseline"), icon("next", 14)])}</tr>`,
         );
       }
       $("list").innerHTML = rows.length
         ? table(
             [
-              "轮次",
-              "阶段",
-              "优化内容",
-              "方向",
-              "本轮收益",
-              "累计加速",
-              "决策",
+              tr("轮次", "Trial"),
+              tr("阶段", "Stage"),
+              tr("优化内容", "Change"),
+              tr("方向", "Phase"),
+              tr("本轮收益", "Gain"),
+              tr("累计加速", "Speedup"),
+              tr("决策", "Decision"),
               "",
             ],
             rows,
           )
-        : '<p style="padding:20px">尚未建立基线</p>';
+        : tr(
+            '<p style="padding:20px">尚未建立基线</p>',
+            '<p style="padding:20px">No baseline yet.</p>',
+          );
     }
     function stop() {
       clearInterval(timer);
@@ -1098,7 +1279,7 @@
         if (!replay) {
           t = 0;
           replay = true;
-          filter = "全部事件";
+          filter = 0;
         }
         play();
       }
@@ -1112,7 +1293,7 @@
       $("modal").innerHTML =
         '<div class="between"><h2>' +
         title +
-        '</h2><button aria-label="关闭" class="icon" onclick="$(\'modal\').close()">' +
+        `</h2><button aria-label="${tr("关闭", "Close")}" class="icon" onclick="$('modal').close()">` +
         icon("close") +
         "</button></div>" +
         body;
@@ -1127,31 +1308,34 @@
     };
     function models() {
       show(
-        "模型对比 · 模拟任务",
-        "<p>选择任务查看进化轨迹。倍数均相对各自的 S3 基线。</p>" +
+        tr("模型对比 · 模拟任务", "Compare simulated runs"),
+        tr(
+          "<p>选择任务查看进化轨迹。倍数均相对各自的 S3 基线。</p>",
+          "<p>Select a run to explore its history. Each speedup uses that run’s S3 baseline.</p>",
+        ) +
           runs
             .map(
               (r, j) =>
-                `<button class="choice" onclick="model=${j};filter='全部事件';tab=0;$('modal').close();seek(end())"><span>${r[0]} ${badge(r[7])}<br><small>Ascend ${r[1]} · ${r[2]}</small></span><span><span style="color:var(--p)">P ${mult(ratio(r[6], 0, r))}</span>　<span class="purple">D ${mult(ratio(r[6], 1, r))}</span> ${icon("next")}</span></button>`,
+                `<button class="choice" onclick="model=${j};filter=0;tab=0;$('modal').close();seek(end())"><span>${r[0]} ${badge(r[7])}<br><small>Ascend ${r[1]} · ${r[2]}</small></span><span><span style="color:var(--p)">P ${mult(ratio(r[6], 0, r))}</span>　<span class="purple">D ${mult(ratio(r[6], 1, r))}</span> ${icon("next")}</span></button>`,
             )
             .join(""),
       );
     }
     function gates() {
       show(
-        "验收报告 · " + run()[0],
-        "<p>模拟数据 · " +
+        tr("验收报告 · ", "Verification · ") + run()[0],
+        tr("<p>模拟数据 · ", "<p>Simulated · ") +
           ids[stage(t)] +
           " " +
           stages[stage(t)] +
           "</p>" +
           table(
-            ["门禁", "检查项", "结果"],
+            [tr("门禁", "Gate"), tr("检查项", "Check"), tr("结果", "Result")],
             [
-              "权重加载与配置",
+              tr("权重加载与配置", "Weight loading and configuration"),
               "GPQA-Diamond ≥ 70%",
-              "缓存及图执行状态",
-              "端到端推理",
+              tr("缓存及图执行状态", "Cache and graph execution"),
+              tr("端到端推理", "End-to-end inference"),
             ].map(
               (v, j) =>
                 "<tr>" +
@@ -1159,8 +1343,11 @@
                   "G" + (j + 1),
                   v,
                   t < (j === 1 ? 28 : 3)
-                    ? "待验证"
-                    : '<span class="green">通过 ' +
+                    ? tr("待验证", "Pending")
+                    : tr(
+                        '<span class="green">通过 ',
+                        '<span class="green">Passed ',
+                      ) +
                       (j === 1 ? "145 / 198" : "") +
                       "</span>",
                 ]) +
@@ -1169,8 +1356,11 @@
           ) +
           "<p>" +
           (t === 28
-            ? "全部门禁已通过。"
-            : "最终验收未完成，当前性能为阶段结果。") +
+            ? tr("全部门禁已通过。", "All gates passed.")
+            : tr(
+                "最终验收未完成，当前性能为阶段结果。",
+                "Final verification is pending. Performance results are provisional.",
+              )) +
           "</p>",
       );
     }
@@ -1181,12 +1371,16 @@
         "<p>" +
           desc[j] +
           "</p><p>" +
-          (n > t ? "尚未开始" : stage(t) === j && j < 7 ? "执行中" : "已完成") +
+          (n > t
+            ? tr("尚未开始", "Not started")
+            : stage(t) === j && j < 7
+              ? tr("执行中", "Running")
+              : tr("已完成", "Complete")) +
           "</p>" +
           (n <= end()
             ? '<button class="primary" onclick="$(\'modal\').close();seek(' +
               n +
-              ')">定位到此阶段</button>'
+              tr(')">定位到此阶段</button>', ')">Jump to stage</button>')
             : ""),
       );
     }
@@ -1204,38 +1398,66 @@
           time(j + 3) +
           "</p>" +
           (j
-            ? "<p>优化假设　" +
+            ? tr("<p>优化假设　", "<p>Hypothesis · ") +
               names[j] +
-              "，降低" +
-              (p ? "逐 Token 解码开销" : "长输入的预填充开销") +
-              "。在相同请求负载下比较吞吐。</p>" +
+              tr("，降低", " to reduce ") +
+              (p
+                ? tr("逐 Token 解码开销", "per-token decoding overhead")
+                : tr(
+                    "长输入的预填充开销",
+                    "prefill overhead for long inputs",
+                  )) +
+              tr(
+                "。在相同请求负载下比较吞吐。</p>",
+                ". Compare throughput at the same request load.</p>",
+              ) +
               table(
-                [phases[p], "对照", "候选", "变化"],
+                [
+                  phases[p],
+                  tr("对照", "Control"),
+                  tr("候选", "Candidate"),
+                  tr("变化", "Change"),
+                ],
                 [
                   "<tr>" +
-                    cells(["吞吐 tok/s", fmt(before), fmt(after), pct(j)]) +
+                    cells([
+                      tr("吞吐 tok/s", "Throughput (tok/s)"),
+                      fmt(before),
+                      fmt(after),
+                      pct(j),
+                    ]) +
                     "</tr>",
                 ],
               ) +
               "<p>" +
               (gains[j] > 0
-                ? "✓ 已采纳　" +
+                ? tr("✓ 已采纳　", "✓ Accepted · ") +
                   (p
                     ? "TPOT p95 " + latency(j, p) + " ms < 20 ms"
                     : "TTFT p95 " + latency(j, p) + " s < 6 s")
-                : "↩ 已回退　吞吐下降，保留上一轮配置。") +
+                : tr(
+                    "↩ 已回退　吞吐下降，保留上一轮配置。",
+                    "↩ Rolled back because throughput fell. The previous configuration was retained.",
+                  )) +
               "</p>"
-            : "<p>16K 输入 · C32 / N64<br>Prefill 输出 1 token，输入吞吐 " +
+            : tr(
+                "<p>16K 输入 · C32 / N64<br>Prefill 输出 1 token，输入吞吐 ",
+                "<p>16K input · C32 / N64<br>Prefill · 1 output token · input throughput ",
+              ) +
               fmt(run()[3]) +
-              " tok/s<br>Decode 输出 1,024 tokens，输出吞吐 " +
+              tr(
+                " tok/s<br>Decode 输出 1,024 tokens，输出吞吐 ",
+                " tok/s<br>Decode · 1,024 output tokens · output throughput ",
+              ) +
               fmt(run()[4]) +
               " tok/s</p>") +
           '<button class="outline" onclick="$(\'modal\').close();seek(' +
           (j + 3) +
-          ')">定位到此轮</button>',
+          tr(')">定位到此轮</button>', ')">Jump to trial</button>'),
       );
     }
-    render();
+    setLanguage();
+    window.addEventListener("hashchange", setLanguage);
     window.addEventListener("resize", draw);
   </script>
 </html>
