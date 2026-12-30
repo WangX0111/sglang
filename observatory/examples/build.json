@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "simulated": true,
+  "runs": [
+    {
+      "id": "ci-42",
+      "name": "Build pipeline",
+      "context": "Linux · 32 vCPU",
+      "status": "running",
+      "stages": ["Measure", "Optimize", "Verify"],
+      "metrics": [
+        {
+          "key": "seconds",
+          "label": "Build time",
+          "unit": "s",
+          "goal": "min"
+        },
+        {
+          "key": "hits",
+          "label": "Cache hits",
+          "unit": "%",
+          "goal": "max"
+        }
+      ],
+      "events": [
+        {
+          "elapsed": 0,
+          "stage": 0,
+          "title": "Collect initial timings",
+          "agent": "CI"
+        },
+        {
+          "elapsed": 420,
+          "stage": 0,
+          "title": "Reference build",
+          "decision": "baseline",
+          "values": {
+            "seconds": 420,
+            "hits": 35
+          }
+        },
+        {
+          "elapsed": 745,
+          "stage": 1,
+          "title": "Reuse object files",
+          "decision": "accepted",
+          "agent": "Builder",
+          "values": {
+            "seconds": 315,
+            "hits": 65
+          }
+        },
+        {
+          "elapsed": 1100,
+          "stage": 1,
+          "title": "Increase worker count",
+          "agent": "Builder",
+          "decision": "rejected",
+          "values": {
+            "seconds": 340
+          },
+          "detail": "CPU contention increased wall time."
+        }
+      ]
+    }
+  ]
+}
